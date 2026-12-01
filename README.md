@@ -39,18 +39,20 @@ reasoning are unaffected.
 
 ## How it works
 
-1. After every turn — a timer 30 s short of cache lifetime: spark/gpt/gemini →
-   570 s, the rest → 270 s. DeepSeek cache lives 85 min, but Hermes evicts
-   the chat from memory after 60 min — so the timer fires at ~59 min.
-   To use the full lifetime, raise the limit with one config block:
+1. After every turn — a timer on the earliest of three deadlines minus its own
+   margin:
 
-   ```yaml
-   agent:
-     agent_cache:
-       idle_ttl_secs: 5400
-   ```
+   - the core cache window minus 3 minutes. Hermes rewrites the history (prunes
+     tool output) on the first service tick after the window ends, so the
+     compaction must commit before it. For a 30-minute window that is 27:00;
+   - the model cache TTL minus 30 seconds: muse-spark 9:30; deepseek and hy4
+     do not get here, their lifetime is longer than the window;
+   - agent eviction minus 30 seconds (59:30) — almost never wins.
 
-   The timer moves to ~76 min on its own, no code changes needed.
+   The timer never goes below 60 seconds. Raising
+   `agent.agent_cache.idle_ttl_secs` is no longer needed: the core cache window
+   is the limit, not eviction.
+
 2. On fire: session still quiet, source not machine, size above gate.
    The gate is your saved ratio (a share of the core compression threshold),
    or half the core threshold when nothing is saved.
@@ -59,8 +61,10 @@ reasoning are unaffected.
 4. The core does the compaction (its own `_compress_context`): locks,
    cooldown, anti-thrash, watermark against races. The plugin only swaps the
    summary LLM call — all middle-replacement logic stays core.
-5. Warm unavailable (no capture, route changed, error) — automatic fallback to
-   the stock aux path.
+5. Warm unavailable (no capture, an error) while the cache is still warm — the
+   compaction runs the stock aux path at full price. Cache already cold or the
+   route changed — the plugin does not compact at all: cold compaction is the
+   core's own job.
 6. Small sessions and machine sessions (cron, subagents, oneshot…) are left alone.
 
 ## Custom context engine
@@ -222,8 +226,9 @@ tools и reasoning не ломаются.
 4. Сжатие делает ядро (свой `_compress_context`): локи, cooldown,
    anti-thrash, watermark против гонок. Плагин подменяет только LLM-вызов
    суммирования — вся логика замены середины остаётся ядровой.
-5. Warm недоступен (нет захвата, сменился маршрут, ошибка) — автоматический
-   откат на штатный aux-путь.
+5. Тёплый путь недоступен (нет захвата, ошибка), но кеш ещё жив — сжатие идёт
+   штатным путём, по полной цене. Кеш уже остыл или маршрут сменился — плагин
+   не сжимает вовсе: холодное сжатие делает сам Hermes.
 6. Маленькие сессии и машинные (cron, субагенты, oneshot…) не трогаются.
 
 ## Свой контекст-движок
