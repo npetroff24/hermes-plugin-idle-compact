@@ -89,10 +89,13 @@ hermes config set context.engine idle_warm
 By default, auto-compression kicks in once the context passes
 half the core compression threshold.
 
-How it works: every message starts a timer — the model
-cache TTL minus 30 seconds. A new message resets the countdown. Idle through the
-whole timer with the context above the gate — compaction runs in
-the background. You come back to an already-slim chat.
+How it works: every message starts a timer — the earliest of three deadlines
+minus its own margin: the core cache window minus 3 minutes, the model cache
+TTL minus 30 seconds, agent eviction minus 30 seconds. A new message resets the
+countdown. Idle through the whole timer with the context above the gate —
+compaction runs in the background while the cache is still warm. If the cache is
+already cold, the plugin stands down: cold compaction is the core's own job. You
+come back to an already-slim chat.
 
 Optional: your own gate as a share of the core compression threshold —
 0.6 means "compact past 60% of the threshold". Lower = earlier and
@@ -197,19 +200,20 @@ tools и reasoning не ломаются.
 
 ## Логика
 
-1. После каждого хода — таймер за 30 сек до смерти кеша: spark/gpt/gemini →
-   570 сек, остальные → 270 сек. У дипсика кеш живёт 85 мин, но Hermes
-   выгоняет чат из памяти через 60 мин — поэтому таймер срабатывает
-   на 59-й минуте. Чтобы использовать полный срок, поднимите лимит
-   строкой в конфиге:
+1. После каждого хода — таймер на самый ранний из трёх сроков минус свой запас:
 
-   ```yaml
-   agent:
-     agent_cache:
-       idle_ttl_secs: 5400
-   ```
+   - окно кеша по часам Hermes минус 3 минуты. Hermes переписывает историю
+     (вырезает tool-выхлоп) в первый служебный тик после конца окна, поэтому
+     сжатие обязано закоммититься до него. Для 30-минутного окна это 27:00;
+   - жизнь кеша модели минус 30 секунд: muse-spark 9:30; deepseek и hy4 сюда
+     не попадают, у них срок длиннее окна;
+   - выселение чата из памяти минус 30 секунд (59:30) — почти никогда не
+     выигрывает.
 
-   Таймер сам переедет на ~76 минут, код трогать не надо.
+   Ниже 60 секунд таймер не опускается. Поднимать
+   `agent.agent_cache.idle_ttl_secs` больше не нужно: ограничением стало окно
+   кеша ядра, а не выселение.
+
 2. Сработал: сессия тиха, источник не машинный, размер > гейта.
    Гейт — сохранённая доля порога сжатия ядра либо половина
    этого порога, если ничего не сохранено.
@@ -248,9 +252,11 @@ hermes config set context.engine idle_warm
 По умолчанию автокомпрессия активируется когда контекст переваливает
 за половину порога сжатия ядра.
 
-Как это работает: после каждого сообщения — таймер: время жизни
-кеша минус 30 секунд. Новое сообщение сбрасывает отсчёт. Досидели в тишине, контекст
-больше гейта — сжатие в фоне. Вернулся — чат уже ужатый.
+Как это работает: после каждого сообщения — таймер на самый ранний срок минус
+запас: окно кеша ядра минус 3 минуты, жизнь кеша модели минус 30 секунд,
+выселение минус 30 секунд. Новое сообщение сбрасывает отсчёт. Досидели в тишине,
+контекст больше гейта — сжатие в фоне, пока кеш ещё тёплый. Если кеш уже остыл,
+плагин не работает: холодное сжатие делает сам Hermes. Вернулся — чат уже ужатый.
 
 Опционально: свой гейт как доля порога сжатия ядра — 0.6 означает
 «жать после 60% порога». Меньше число — раньше и чаще.
