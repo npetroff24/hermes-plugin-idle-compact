@@ -56,10 +56,11 @@ class TestNoScatteredTimeLiterals(unittest.TestCase):
 
 
 class TestPolicyValues(unittest.TestCase):
-    def test_arm_window_follows_model_ttl(self):
+    def test_arm_window_equals_provider_ttl(self):
         p = _policy()
-        self.assertAlmostEqual(p.arm_window_for("deepseek-v4.1-flash"), 5100 * p.TTL_FACTOR)
-        self.assertAlmostEqual(p.arm_window_for("claude-sonnet"), 300 * p.TTL_FACTOR)
+        # Один запас на всё: копия живёт ровно столько, сколько кеш.
+        self.assertAlmostEqual(p.arm_window_for("deepseek-v4.1-flash"), 5100)
+        self.assertAlmostEqual(p.arm_window_for("claude-sonnet"), 300)
 
     def test_capture_age_matches_provider_ttl(self):
         p = _policy()
@@ -71,10 +72,23 @@ class TestPolicyValues(unittest.TestCase):
         self.assertAlmostEqual(p.schedule_delay_for("deepseek-v4.1-flash", 3600.0), 3600.0 - p.SCHEDULE_MARGIN_S)
         self.assertAlmostEqual(p.schedule_delay_for("claude-sonnet", 3600.0), 300 - p.SCHEDULE_MARGIN_S)
 
+    def test_schedule_delay_is_capped_by_core_window(self):
+        p = _policy()
+        # Окно ядра 1800 -> запас на коммит, а не 30 с.
+        self.assertAlmostEqual(p.schedule_delay_for("deepseek-v4.1-flash", 3600.0, 1800.0),
+                               1800.0 - p.CORE_COMMIT_MARGIN_S)
+        # Короткий TTL модели всё равно раньше: spark 600 - 30 = 570.
+        self.assertAlmostEqual(p.schedule_delay_for("muse-spark-1.3-contributor", 3600.0, 1800.0), 570.0)
+
+    def test_unknown_model_not_capped_by_table(self):
+        p = _policy()
+        self.assertAlmostEqual(p.schedule_delay_for("my-model-x", 3600.0, 1800.0),
+                               1800.0 - p.CORE_COMMIT_MARGIN_S)
+
     def test_schedule_margin_is_absolute(self):
         p = _policy()
-        # Короткий TTL: запас 30 с, а не доля (×0.9 от 60 давал бы 6 с рулетки).
-        self.assertAlmostEqual(p.schedule_delay_for("claude-sonnet", 60.0), 30.0)
+        # Короткий TTL: запас 30 с, а не доля; ниже MIN_DELAY не опускаемся.
+        self.assertAlmostEqual(p.schedule_delay_for("claude-sonnet", 60.0), p.MIN_DELAY_S)
 
     def test_watchdog_grace_has_named_floor(self):
         p = _policy()

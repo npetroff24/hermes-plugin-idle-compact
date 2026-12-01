@@ -16,11 +16,13 @@ from .model_ttl import DEFAULT_TTL_SECONDS, TTL_BY_MODEL_SUBSTR, ttl_for_model
 
 __all__ = [
     "AGENT_CACHE_IDLE_TTL_DEFAULT_S",
+    "CORE_COMMIT_MARGIN_S",
     "CORE_COMPACTION_TTL_S",
     "DEFAULT_TTL_SECONDS",
+    "MIN_DELAY_S",
     "REQUEST_TIMEOUT_S",
+    "SCHEDULE_MARGIN_S",
     "TTL_BY_MODEL_SUBSTR",
-    "TTL_FACTOR",
     "WATCHDOG_MIN_GRACE_S",
     "arm_window_for",
     "capture_max_age_for",
@@ -28,9 +30,6 @@ __all__ = [
     "ttl_for",
     "watchdog_grace",
 ]
-
-# Доля TTL для свежести захвата (arm_window_for): повтор старше — бессмысленен.
-TTL_FACTOR = 0.9
 
 # Таймаут одного запроса суммаризации, секунды. Живое сжатие длится дольше
 # дефолтных 5 с httpx, но не бесконечно.
@@ -58,8 +57,14 @@ def ttl_for(model: str) -> int:
 
 
 def arm_window_for(model: str) -> float:
-    """Сколько секунд захват считается достаточно свежим для тёплого повтора."""
-    return ttl_for_model(model) * TTL_FACTOR
+    """Сколько секунд захват годен для тёплого повтора.
+
+    Ровно срок жизни кеша: пока префикс у провайдера тот же, повтор осмыслен.
+    Запас до смерти кеша — не здесь, а в ``schedule_delay_for``: два запаса
+    (доля TTL и абсолютные секунды) означали одно и то же и на коротких TTL
+    убивали копию раньше выстрела.
+    """
+    return float(ttl_for_model(model))
 
 
 def capture_max_age_for(model: str) -> float:
@@ -67,17 +72,36 @@ def capture_max_age_for(model: str) -> float:
     return float(ttl_for_model(model))
 
 
-# Запас таймера до смерти кеша, секунды: выстрел идёт за SCHEDULE_MARGIN_S
-# до истечения TTL. Абсолютный запас, а не доля: важен момент ПРИХОДА
-# replay-запроса (lookup кеша), а не финиш всего сжатия — 30 с покрывают
-# джиттер планировщика и сеть, а на коротких TTL не вырождаются в рулетку
-# (×0.9 от 60 с давал бы 6 с запаса).
+#: Запас таймера до смерти кеша, секунды: выстрел идёт за SCHEDULE_MARGIN_S
+#: до истечения TTL. Абсолютный запас, а не доля: важен момент ПРИХОДА
+#: replay-запроса (lookup кеша), а не финиш всего сжатия — 30 с покрывают
+#: джиттер планировщика и сеть, а на коротких TTL не вырождаются в рулетку.
 SCHEDULE_MARGIN_S = 30.0
 
+#: Запас до конца окна кеша ядра: ядро почистит историю в первый служебный тик
+#: после истечения окна, и наша работа обязана быть закоммичена до этого.
+#: Это длительность саммари (по леджеру 15–150 с) плюс джиттер тика.
+CORE_COMMIT_MARGIN_S = 180.0
 
-def schedule_delay_for(model: str, evict_ttl: float) -> float:
-    """Пауза планировщика: min(TTL кеша, TTL выселения агента) минус запас."""
-    return float(min(ttl_for_model(model), evict_ttl)) - SCHEDULE_MARGIN_S
+#: Минимальная пауза: ниже некуда — бессмысленно ставить таймер раньше.
+MIN_DELAY_S = 60.0
+
+
+def schedule_delay_for(model: str, evict_ttl: float, window_s: float | None = None) -> float:
+    """Пауза до фонового сжатия: самый ранний из трёх сроков минус его запас.
+
+    ``window_s`` — сколько осталось до конца окна кеша по часам ядра. Именно
+    ядро ломает префикс своей чисткой tool-выхлопа, поэтому до его тика нужен
+    запас на сам коммит. Смерть кеша у провайдера и выселение агента — не
+    события ядра: там достаточно 30 с, чтобы повторный запрос ушёл вовремя.
+    """
+    limits = [
+        float(ttl_for_model(model)) - SCHEDULE_MARGIN_S,
+        float(evict_ttl) - SCHEDULE_MARGIN_S,
+    ]
+    if window_s is not None and window_s > 0:
+        limits.append(float(window_s) - CORE_COMMIT_MARGIN_S)
+    return max(MIN_DELAY_S, min(limits))
 
 
 def watchdog_grace(delay: float) -> float:

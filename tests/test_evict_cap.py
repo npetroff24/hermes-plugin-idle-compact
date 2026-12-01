@@ -45,6 +45,18 @@ class TestEvictCap(unittest.TestCase):
         # min(600, 5400) - 30 = 570.
         self.assertAlmostEqual(mod._delay_for_model("muse-spark-1.3-contributor"), 570.0)
 
+    def test_core_window_caps_delay(self):
+        mod = self._mod_with_config("compression:\n  threshold_tokens: 100000\n")
+        # Окно ядра 1800 -> 1800 - 180 = 1620: успеваем закоммитить до его тика.
+        self.assertAlmostEqual(
+            mod._delay_for_model("deepseek-v4.1-flash", window_s=1800.0), 1620.0)
+
+    def test_core_window_does_not_delay_short_model(self):
+        mod = self._mod_with_config("compression:\n  threshold_tokens: 100000\n")
+        # Своя смерть кеша (600 - 30) раньше окна ядра.
+        self.assertAlmostEqual(
+            mod._delay_for_model("muse-spark-1.3-contributor", window_s=1800.0), 570.0)
+
     def test_broken_config_falls_back(self):
         mod = self._mod_with_config("agent: [unclosed\n")
         self.assertEqual(mod._evict_ttl(), 3600.0)

@@ -369,15 +369,76 @@ def _evict_ttl(cfg: dict | None = None) -> float:
     return policy.AGENT_CACHE_IDLE_TTL_DEFAULT_S
 
 
-def _delay_for_model(model: str, session_id: str | None = None, cfg: dict | None = None) -> float:
+def _core_window_remaining(agent) -> float | None:
+    """Сколько секунд осталось до конца окна prompt-cache по часам ядра.
+
+    Именно это окно ядро проверяет перед своей чисткой tool-выхлопа, и именно
+    оно ломает префикс. Берём только окно, которому можно верить: ``proven``
+    или ``declared``. Приватный API ядра — любая поломка не ошибка плагина,
+    а отсутствие границы: тогда работает старая формула (модель и выселение).
+    """
+    try:
+        from agent.prompt_cache_clock import DECLARED, PROVEN, cache_window
+
+        w = cache_window(agent)
+        if w is None:
+            return None
+        if getattr(w, "confidence", None) not in (PROVEN, DECLARED):
+            return None
+        end = getattr(w, "estimated_until", None)
+        if end is None:
+            return None
+        return max(0.0, float(end) - time.time())
+    except Exception:
+        return None
+
+
+# {session_id: (когда прочитали, сколько секунд осталось до конца окна ядра)}
+_window_left: dict[str, tuple[float, float | None]] = {}
+
+
+def _note_window_left(session_id: str, seconds: float | None) -> None:
+    """Запомнить остаток окна кеша, прочитанный на текущем ходу."""
+    _window_left[session_id] = (time.time(), seconds)
+
+
+def _window_left_for(session_id: str) -> float | None:
+    """Остаток окна кеша с этого хода; старше минуты — не верим."""
+    rec = _window_left.get(session_id)
+    if not rec:
+        return None
+    ts, seconds = rec
+    if time.time() - ts > 60:
+        _window_left.pop(session_id, None)
+        return None
+    return seconds
+
+
+def _cache_warm_now(agent) -> bool:
+    """Кеш гарантированно жив — только тогда тёплый проход имеет смысл.
+
+    Холодное сжатие — работа ядра (его cache-edge compact), а не наша: без
+    скидки в 15 раз плагин не нужен. Неизвестное окно считаем холодным.
+    """
+    try:
+        from agent.prompt_cache_clock import cache_certainly_warm, cache_window
+
+        w = cache_window(agent)
+        return w is not None and bool(cache_certainly_warm(w))
+    except Exception:
+        return False
+
+
+def _delay_for_model(model: str, session_id: str | None = None, cfg: dict | None = None,
+                     window_s: float | None = None) -> float:
     test = _test_settings(session_id)
     if test.get("seconds"):
         try:
             return float(test["seconds"])
         except Exception:
             pass
-    # Задержка = min(TTL модели, TTL выселения агента) x запас: сжатие идёт
-    # пока живы И провайдерский кеш, И агент в памяти gateway.
+    # Задержка = самый ранний из трёх сроков минус свой запас: сжатие идёт пока
+    # живы И провайдерский кеш, И окно ядра, И агент в памяти gateway.
     model_ttl = _ttl_for_model(model)
     if cfg is None:
         cfg = _read_config()
@@ -388,9 +449,10 @@ def _delay_for_model(model: str, session_id: str | None = None, cfg: dict | None
             "idle-compact: %s: кеш живёт %dс, но Hermes выселяет агент "
             "через %dс — таймер урезан до %dс. Поднимите "
             "agent.agent_cache.idle_ttl_secs для полного TTL.",
-            model, model_ttl, int(evict), int(policy.schedule_delay_for(model, evict)),
+            model, model_ttl, int(evict),
+            int(policy.schedule_delay_for(model, evict, window_s)),
         )
-    return policy.schedule_delay_for(model, evict)
+    return policy.schedule_delay_for(model, evict, window_s)
 
 
 def _rough_tokens(session_id: str) -> int:
@@ -1042,6 +1104,14 @@ def _fire(session_id: str, stamp: float, model: str, ctx=None) -> None:
                 exact,
             )
             return
+        # Только тёплым. Без скидки в 15 раз сжатие — работа ядра, а не наша:
+        # после его чистки префикс другой и кеша на него нет.
+        if not _cache_warm_now(agent_live):
+            logger.info(
+                "idle-compact: session %s кеш уже не тёплый — не сжимаю (это делает ядро)",
+                session_id,
+            )
+            return
         if DRY_RUN or not WRITE_ENABLED or (ALLOWLIST and session_id not in ALLOWLIST):
             logger.info(
                 "idle-compact dry-run: session %s model %s idle %.1fmin "
@@ -1183,6 +1253,11 @@ def _arm_engine(session_id: str) -> None:
         )
         return
     agent, comp, _route, _runner = found
+    # Окно кеша читаем здесь: живой агент уже в руках, второй поиск не нужен.
+    try:
+        _note_window_left(session_id, _core_window_remaining(agent))
+    except Exception:
+        pass
     begin = getattr(comp, "begin_warm", None)
     if not callable(begin):
         _once_info(
@@ -1222,7 +1297,7 @@ def _on_session_end(session_id: str = "", **kwargs) -> None:
         return
     model = row.get("model") or ""
     cfg = _read_config()  # один парс на вызов хука — дальше только проброс
-    delay = _delay_for_model(model, session_id, cfg)
+    delay = _delay_for_model(model, session_id, cfg, window_s=_window_left_for(session_id))
     stamp = time.time()
     try:
         from contextvars import copy_context
@@ -1239,10 +1314,12 @@ def _on_session_end(session_id: str = "", **kwargs) -> None:
         t.start()
     _remember(session_id, stamp + delay, stamp, model)
     gate = _live_gate(session_id=session_id, cfg=cfg)
+    _window_s = _window_left_for(session_id)
     logger.info(
-        "idle-compact: timer %.0fs for session %s model %s (gate %s | test=%s ttl=%s)",
+        "idle-compact: timer %.0fs for session %s model %s (gate %s | test=%s ttl=%s window=%s)",
         delay, session_id, model, gate if gate is not None else "n/a",
         _test_settings(session_id) or "-", _ttl_for_model(model),
+        f"{_window_s:.0f}s" if _window_s is not None else "n/a",
     )
 
 
@@ -1473,12 +1550,20 @@ def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
                 after = int(estimate_messages_tokens_rough(new_msgs))
             except Exception:
                 after = None
-            try:
-                from . import savings
-                savings.end_compaction(session_id, after, warm_usage=_last_warm_usage)
-                savings.log_summary(session_id)
-            except Exception:
-                logger.exception("idle-compact: savings end failed")
+            if did_compress:
+                try:
+                    from . import savings
+                    savings.end_compaction(session_id, after, warm_usage=_last_warm_usage)
+                    savings.log_summary(session_id)
+                except Exception:
+                    logger.exception("idle-compact: savings end failed")
+            else:
+                # Сжатия не было — в леджере ему тоже не место.
+                try:
+                    from . import savings
+                    savings.abort_compaction(session_id)
+                except Exception:
+                    pass
         except Exception:
             logger.exception("idle-compact COMPRESS FAILED: %s", session_id)
             try:
@@ -2081,7 +2166,7 @@ def _panel_context(session_id: str | None, exact: int | None = None) -> tuple[in
     """
     if not session_id:
         return None, None
-    size = exact if exact else _cached_usage(session_id)
+    size = exact if exact else _apply_core_size(session_id, _cached_usage(session_id))
     if size <= 0:
         return None, None
     gate = None
