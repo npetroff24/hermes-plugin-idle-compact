@@ -259,7 +259,9 @@ def _live_target(window_tokens: int | None = None, cfg: dict | None = None) -> i
     except Exception as exc:
         if not _warned_no_config:
             _warned_no_config = True
-            logger.warning("idle-compact: no live target (%s), skipping until config readable", exc)
+            logger.warning(
+                "idle-compact: гейт не посчитать (%s) — нет ни окна модели, ни порога в конфиге", exc
+            )
         return None
 
 
@@ -325,7 +327,8 @@ def _gate_ratio(session_id: str | None = None, cfg: dict | None = None) -> tuple
     return DEFAULT_GATE_RATIO, "threshold"
 
 
-def _live_gate(comp=None, session_id: str | None = None, cfg: dict | None = None) -> int | None:
+def _live_gate(comp=None, session_id: str | None = None, cfg: dict | None = None,
+               model: str | None = None) -> int | None:
     test = _test_settings(session_id)
     if test.get("gate"):
         try:
@@ -339,6 +342,12 @@ def _live_gate(comp=None, session_id: str | None = None, cfg: dict | None = None
     # Доля порога сжатия ядра: следует за настройкой пользователя,
     # как половинный гейт простоя в самом ядре.
     thr = _live_threshold(window or None, cfg)
+    if not thr:
+        # Хук без движка: окна от компрессора нет, а порог — доля окна.
+        # Берём замеренное ранее окно модели (idle_compact_windows.json),
+        # иначе доля не считается вовсе и гейт молча пропадает.
+        win = int(_cached_window(model or getattr(comp, "model", "") or "") or 0)
+        thr = _live_threshold(win or None, cfg)
     if thr:
         return int(ratio * thr)
     target = _live_target(cfg=cfg)
@@ -443,15 +452,32 @@ def _delay_for_model(model: str, session_id: str | None = None, cfg: dict | None
     if cfg is None:
         cfg = _read_config()
     evict = _evict_ttl(cfg)
-    if model_ttl > evict and model not in _warned_evict_cap:
+    if model not in _warned_evict_cap:
         _warned_evict_cap.add(model)
-        logger.warning(
-            "idle-compact: %s: кеш живёт %dс, но Hermes выселяет агент "
-            "через %dс — таймер урезан до %dс. Поднимите "
-            "agent.agent_cache.idle_ttl_secs для полного TTL.",
-            model, model_ttl, int(evict),
-            int(policy.schedule_delay_for(model, evict, window_s)),
+        delay = policy.schedule_delay_for(model, evict, window_s)
+        # Таймер режет самый ранний из трёх сроков — и совет «поднимите TTL»
+        # верен только тогда, когда режет именно выселение агента.
+        by_window = window_s is not None and (
+            window_s - policy.CORE_COMMIT_MARGIN_S
+            <= min(model_ttl - policy.SCHEDULE_MARGIN_S, evict - policy.SCHEDULE_MARGIN_S)
         )
+        if by_window:
+            logger.info(
+                "idle-compact: %s: таймер %dс ограничен окном кеша ядра (%dс минус запас); "
+                "кеш модели %dс, выселение %dс",
+                model, int(delay), int(window_s), model_ttl, int(evict),
+            )
+        elif model_ttl <= evict:
+            logger.info(
+                "idle-compact: %s: таймер %dс ограничен жизнью кеша модели (%dс); выселение %dс",
+                model, int(delay), model_ttl, int(evict),
+            )
+        else:
+            logger.warning(
+                "idle-compact: %s: таймер %dс ограничен выселением агента (%dс), кеш модели %dс — "
+                "поднимите agent.agent_cache.idle_ttl_secs, если нужен полный срок",
+                model, int(delay), int(evict), model_ttl,
+            )
     return policy.schedule_delay_for(model, evict, window_s)
 
 
@@ -1313,7 +1339,7 @@ def _on_session_end(session_id: str = "", **kwargs) -> None:
         _timers[session_id] = t
         t.start()
     _remember(session_id, stamp + delay, stamp, model)
-    gate = _live_gate(session_id=session_id, cfg=cfg)
+    gate = _live_gate(session_id=session_id, cfg=cfg, model=model)
     _window_s = _window_left_for(session_id)
     logger.info(
         "idle-compact: timer %.0fs for session %s model %s (gate %s | test=%s ttl=%s window=%s)",
@@ -1346,6 +1372,10 @@ def _gate_floor(compressor, session_id: str | None = None) -> int | None:
     thr_now = int(getattr(compressor, "threshold_tokens", 0) or 0)
     if not thr_now:
         thr_now = _live_threshold(window_now or None, _gcfg) or 0
+    if not thr_now:
+        # Компрессор без context_length (хук без движка) — берём замеренное окно.
+        win_cached = _cached_window(getattr(compressor, "model", "") or "")
+        thr_now = _live_threshold(win_cached or None, _gcfg) or 0
     if thr_now > 0:
         # Доля живого порога компрессора — приоритетнее цели и режима.
         return int(ratio * thr_now)
