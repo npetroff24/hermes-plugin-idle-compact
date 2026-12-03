@@ -96,6 +96,7 @@ def _test_settings(session_id: str | None = None) -> dict:
         logger.debug("idle-compact: test settings read failed", exc_info=True)
         return {}
 GATE_K = 2.0          # сжимаем только если контекст >= 2x цели сжатия
+RESULT_FACTOR = 3.0   # пол гейта: вход должен быть не меньше 3x ожидаемого результата
 THRESHOLD_TOKENS = 500_000   # запасной порог, если конфиг нечитаем
 TARGET_RATIO = 0.2           # сверено: tokens_after ~0.2 x threshold
 # Машинные источники сессий: сжимать их в фоне не надо. Всё остальное считаем
@@ -349,7 +350,12 @@ def _live_gate(comp=None, session_id: str | None = None, cfg: dict | None = None
         win = int(_cached_window(model or getattr(comp, "model", "") or "") or 0)
         thr = _live_threshold(win or None, cfg)
     if thr:
-        return int(ratio * thr)
+        gate = int(ratio * thr)
+        if comp is not None:
+            expected = _expected_result_tokens(comp)
+            if expected > 0:
+                gate = max(gate, int(RESULT_FACTOR * expected))
+        return gate
     target = _live_target(cfg=cfg)
     return int(target * GATE_K) if target else None
 
@@ -1349,7 +1355,38 @@ def _on_session_end(session_id: str = "", **kwargs) -> None:
     )
 
 
-def _gate_floor(compressor, session_id: str | None = None) -> int | None:
+def _expected_result_tokens(compressor, messages=None) -> int:
+    """Сколько примерно останется после сжатия: голова + саммари + хвост.
+
+    Все три слагаемых читаются с живого движка: саммари и хвост — его готовые
+    бюджеты (в lean-режиме хвост считается своим алгоритмом, цель не участвует),
+    голова — фактический размер system prompt и ``protect_first_n`` сообщений.
+    Нули вместо значений не выдумываем: чего нет, того нет.
+    """
+    def _int(name: str) -> int:
+        try:
+            return max(0, int(getattr(compressor, name, 0) or 0))
+        except Exception:
+            return 0
+
+    summary = _int("max_summary_tokens")
+    tail = _int("tail_token_budget")
+    head = 0
+    n = _int("protect_first_n")
+    if messages:
+        try:
+            from agent.model_metadata import estimate_messages_tokens_rough
+            rows = list(messages)
+            # system prompt идёт отдельным первым сообщением — он несжимаем.
+            take = n + 1 if rows and (rows[0].get("role") == "system") else n
+            if take > 0:
+                head = int(estimate_messages_tokens_rough(rows[:take]))
+        except Exception:
+            head = 0
+    return summary + tail + head
+
+
+def _gate_floor(compressor, session_id: str | None = None, messages=None) -> int | None:
     """Пол из живого порога компрессора + anti-thrash. Нет данных — None (скип)."""
     # Тестовый режим: явный гейт из файла имеет приоритет.
     test = _test_settings(session_id)
@@ -1378,7 +1415,13 @@ def _gate_floor(compressor, session_id: str | None = None) -> int | None:
         thr_now = _live_threshold(win_cached or None, _gcfg) or 0
     if thr_now > 0:
         # Доля живого порога компрессора — приоритетнее цели и режима.
-        return int(ratio * thr_now)
+        gate = int(ratio * thr_now)
+        # Но вход обязан быть заметно больше результата, иначе сжатие не окупится:
+        # держим пол от ожидаемого размера после сжатия.
+        expected = _expected_result_tokens(compressor, messages)
+        if expected > 0:
+            gate = max(gate, int(RESULT_FACTOR * expected))
+        return gate
     if target is None:
         # Фактическое окно модели из живого компрессора — не выдуманное.
         window = int(getattr(compressor, "context_length", 0) or 0)
@@ -1386,6 +1429,9 @@ def _gate_floor(compressor, session_id: str | None = None) -> int | None:
     if target is None:
         return None
     floor = int(target * GATE_K)
+    expected = _expected_result_tokens(compressor, messages)
+    if expected > 0:
+        floor = max(floor, int(RESULT_FACTOR * expected))
     last = getattr(compressor, "last_compression_rough_tokens", 0)
     if isinstance(last, int) and not isinstance(last, bool) and last > 0:
         floor = max(floor, last + target)
@@ -1464,7 +1510,7 @@ def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
         exact = int(estimate_messages_tokens_rough(messages))
     except Exception:
         exact = size
-    floor = _gate_floor(comp, session_id)
+    floor = _gate_floor(comp, session_id, messages)
     if floor is None:
         logger.info("idle-compact: session %s no live floor, skip", session_id)
         return
