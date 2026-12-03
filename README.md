@@ -53,9 +53,11 @@ reasoning are unaffected.
    `agent.agent_cache.idle_ttl_secs` is no longer needed: the core cache window
    is the limit, not eviction.
 
-2. On fire: session still quiet, source not machine, size above gate.
-   The gate is your saved ratio (a share of the core compression threshold),
-   or half the core threshold when nothing is saved.
+2. On fire — three conditions met: the session is idle, not machine (no cron,
+   no subagent), context above the gate.
+   The gate is 0.5 of the core compression threshold by default, and you can set
+   your own. The plugin floors it: the gate is never below the expected context
+   after compaction × 3.
 3. The plugin grabs the last real request (`pre_api_request` hook) and enables
    the warm path on its own context engine.
 4. The core does the compaction (its own `_compress_context`): locks,
@@ -103,7 +105,7 @@ come back to an already-slim chat.
 
 Optional: your own gate as a share of the core compression threshold —
 0.6 means "compact past 60% of the threshold". Lower = earlier and
-more often.
+more often. It never goes below the expected context after compaction × 3.
 Set it in the Plugins hub (→ Save), or with one command:
 
 ```bash
@@ -218,9 +220,10 @@ tools и reasoning не ломаются.
    `agent.agent_cache.idle_ttl_secs` больше не нужно: ограничением стало окно
    кеша ядра, а не выселение.
 
-2. Сработал: сессия тиха, источник не машинный, размер > гейта.
-   Гейт — сохранённая доля порога сжатия ядра либо половина
-   этого порога, если ничего не сохранено.
+2. Сработал — значит сошлись три условия: простой выдержан, сессия не машинная
+   (не cron, не субагент), контекст больше порога.
+   Порог по умолчанию 0.5, можно изменить на свой. Плагин ограничивает порог
+   снизу: он не меньше ожидаемого контекста после сжатия × 3.
 3. Плагин захватывает последний реальный запрос (хук `pre_api_request`) и
    включает warm-путь на своём контекст-движке.
 4. Сжатие делает ядро (свой `_compress_context`): локи, cooldown,
@@ -260,11 +263,12 @@ hermes config set context.engine idle_warm
 Как это работает: после каждого сообщения — таймер на самый ранний срок минус
 запас: окно кеша ядра минус 3 минуты, жизнь кеша модели минус 30 секунд,
 выселение минус 30 секунд. Новое сообщение сбрасывает отсчёт. Досидели в тишине,
-контекст больше гейта — сжатие в фоне, пока кеш ещё тёплый. Если кеш уже остыл,
+контекст больше порога — сжатие в фоне, пока кеш ещё тёплый. Если кеш уже остыл,
 плагин не работает: холодное сжатие делает сам Hermes. Вернулся — чат уже ужатый.
 
-Опционально: свой гейт как доля порога сжатия ядра — 0.6 означает
-«жать после 60% порога». Меньше число — раньше и чаще.
+Опционально: свой порог как доля порога сжатия ядра — 0.6 означает
+«жать после 60% порога». Меньше число — раньше и чаще. Ниже ожидаемого
+контекста после сжатия × 3 порог всё равно не опустится.
 Задаётся в хабе плагинов (→ Сохранить) либо одной командой:
 
 ```bash
