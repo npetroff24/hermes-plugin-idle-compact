@@ -242,8 +242,13 @@ class TestToastAndBar(UsageLiveBase):
     def test_bar_numbers(self):
         mod, _ = self._home_full(tokens=245000)
         bar = mod._bar_numbers("s-t")
-        self.assertEqual(bar, {"used": 245000, "idle_gate": 300000,
-                               "threshold": 500000})
+        self.assertEqual(bar.get("used"), 245000)
+        self.assertEqual(bar.get("idle_gate"), 300000)
+        self.assertEqual(bar.get("threshold"), 500000)
+        # Режим хвоста виден в подсказке чипа: lean — 2.5% окна (кап 25k).
+        self.assertEqual(bar.get("tail_mode"), "lean")
+        self.assertEqual(bar.get("tail"), 25000)
+        self.assertEqual(bar.get("after"), 35000)
 
     def test_bar_none_without_usage(self):
         mod, _ = self._home_full()

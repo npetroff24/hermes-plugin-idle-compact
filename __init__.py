@@ -2081,7 +2081,7 @@ def _breakdown_size(session_id: str | None) -> int | None:
         return None
 
 
-def _rpc_status(params=None, session_id: str | None = None, _exact: bool = True, **kwargs):
+def _rpc_status(params=None, session_id: str | None = None, _exact: bool = True, **kwargs) -> dict:
     """RPC ``plugin.idle-compact.status`` для десктопной половины.
 
     Возвращает JSON: короткая строка чипа + полная панель тоста.
@@ -2094,14 +2094,121 @@ def _rpc_status(params=None, session_id: str | None = None, _exact: bool = True,
         sid = params.get("session_id") or session_id
         exact = _breakdown_size(sid) if _exact else None
         size, gate = _panel_context(sid, exact=exact)
+        ti = _tail_info(sid, live=bool(_exact))
+        if ti and ti.get("gate"):
+            gate = ti["gate"]
         if size is not None and gate:
             chip = "Ready" if size >= gate else f"{_fmt_k(gate - size)} left"
         else:
             chip = "idle-compact"
-        panel = _toast_panel(sid, exact=exact)
-        return {"chip": chip, "panel": panel, "bar": _bar_numbers(sid, exact=exact)}
+        panel = _toast_panel(sid, exact=exact, tail=ti)
+        return {"chip": chip, "panel": panel, "bar": _bar_numbers(sid, exact=exact, tail=ti)}
     except Exception as exc:
         return {"chip": "idle-compact", "panel": f"idle-compact: status failed ({exc})"}
+
+
+_TAIL_CACHE: dict[str, tuple[float, dict]] = {}
+_TAIL_CACHE_TTL = 300.0  # сек: режим хвоста не меняется от хода к ходу
+
+
+def _tail_info(session_id: str | None = None, live: bool = True) -> dict | None:
+    """Режим хвоста и что останется после сжатия — для панели и тоста.
+
+    Режим читается с ЖИВОГО движка (``comp.tail_mode``): конфиг может
+    говорить одно, а движок считать по другому, если не пробросил ручку.
+    ``live=False`` — дешёвый путь для пуша на каждом ходу: живой агент не
+    ищется, берётся кэш прошлого клика, иначе считается по конфигу и
+    помечается ``source='config'``, чтобы цифра не выдавалась за факт.
+
+    Возвращает ``{mode, tail, summary, after, threshold, share, source}``
+    или None, если хвост посчитать не из чего.
+    """
+    comp = None
+    if session_id and live:
+        try:
+            found = _resident(session_id)
+            if found:
+                comp = found[1]
+        except Exception:
+            comp = None
+    elif session_id:
+        hit = _TAIL_CACHE.get(session_id)
+        if hit and time.time() - hit[0] < _TAIL_CACHE_TTL:
+            return hit[1]
+    try:
+        cfg = _read_config()
+    except Exception:
+        cfg = None
+    cfg = cfg or {}
+    comp_cfg = cfg.get("compression") or {}
+    window = int(getattr(comp, "context_length", 0) or 0)
+    if not window and session_id:
+        try:
+            row = _session_row(session_id)
+            model = (row or {}).get("model") or ""
+            window = int(_cached_window(model) or 0) if model else 0
+        except Exception:
+            window = 0
+
+    mode = str(getattr(comp, "tail_mode", "") or "").strip().lower() if comp is not None else ""
+    tail = int(getattr(comp, "tail_token_budget", 0) or 0) if comp is not None else 0
+    summary = int(getattr(comp, "max_summary_tokens", 0) or 0) if comp is not None else 0
+    thr = int(getattr(comp, "threshold_tokens", 0) or 0) if comp is not None else 0
+    source = "engine" if mode and tail else "config"
+
+    if source == "config":
+        mode = str(comp_cfg.get("tail_mode") or "lean").strip().lower()
+        if mode not in ("legacy", "lean"):
+            mode = "lean"
+        try:
+            thr = thr or int(_live_threshold(window or None, cfg) or 0)
+        except Exception:
+            thr = thr or 0
+        if mode == "legacy":
+            try:
+                ratio = float(comp_cfg.get("target_ratio") or 0.2)
+            except Exception:
+                ratio = 0.2
+            tail = int(thr * ratio) if thr else 0
+        else:
+            try:
+                from agent.context_compressor_tail import lean_tail_budget
+
+                tail = int(lean_tail_budget(window, thr)) if window and thr else 0
+            except Exception:
+                tail = 0
+        if window:
+            summary = min(int(window * 0.05), 10_000)
+    if not tail:
+        return None
+    try:
+        ratio, _base = _gate_ratio(session_id, cfg)
+    except Exception:
+        ratio = DEFAULT_GATE_RATIO
+    share = int(ratio * thr) if thr else 0
+    gate = 0
+    if comp is not None:
+        try:
+            gate = int(_live_gate(comp, session_id, cfg) or 0)
+        except Exception:
+            gate = 0
+    if not gate:
+        # Без живого движка голова неизвестна: пол считаем по хвосту и
+        # саммари и говорим об этом в панели, а не выдаём за факт.
+        gate = max(share, int(RESULT_FACTOR * (tail + summary)))
+    info = {
+        "mode": mode,
+        "tail": tail,
+        "summary": summary,
+        "after": tail + summary,
+        "threshold": thr,
+        "share": share,
+        "gate": gate,
+        "source": source,
+    }
+    if source == "engine" and session_id:
+        _TAIL_CACHE[session_id] = (time.time(), info)
+    return info
 
 
 def _cmd_status(raw_args: str = "", session_id: str | None = None, _exact_size: int | None = None) -> str:
@@ -2129,7 +2236,10 @@ def _cmd_status(raw_args: str = "", session_id: str | None = None, _exact_size: 
         lines.append(brk)
         if stats["last_ts"] > 0:
             lines.append(f"last compaction: {_fmt_ts(stats['last_ts'])}")
+    ti = _tail_info(session_id)
     size, gate = _panel_context(session_id, exact=_exact_size)
+    if ti and ti.get("gate"):
+        gate = ti["gate"]
     if size is not None:
         src = "core count" if _exact_size else "provider usage"
         ctx = f"current context: {_fmt_k(size)} ({src})"
@@ -2139,6 +2249,22 @@ def _cmd_status(raw_args: str = "", session_id: str | None = None, _exact_size: 
             else:
                 ctx += f" · {_fmt_k(gate - size)} left before compaction (limit {_fmt_k(gate)})"
         lines.append(ctx)
+    if ti:
+        rule = ("threshold × target_ratio" if ti["mode"] == "legacy"
+                else "2.5% of window, 10–25k")
+        lines.append(
+            f"tail: {ti['mode']} · {_fmt_k(ti['tail'])} kept verbatim + summary "
+            f"≤{_fmt_k(ti['summary'])} → {_fmt_k(ti['after'])} after compaction "
+            f"(rule: {rule}; source: {ti['source']})"
+        )
+    if gate and ti and ti.get("threshold"):
+        note = ""
+        if ti.get("share") and gate > ti["share"]:
+            note = f" — raised by the 3× result floor (share would be {_fmt_k(ti['share'])})"
+        lines.append(
+            f"background: fires between {_fmt_k(gate)} and {_fmt_k(ti['threshold'])} "
+            f"while idle{note}"
+        )
     watch = _panel_watch(session_id)
     if watch:
         lines.append(watch)
@@ -2167,16 +2293,21 @@ def _fmt_dur(seconds: float) -> str:
     return f"~{s}s"
 
 
-def _bar_numbers(session_id: str | None, exact: int | None = None) -> dict | None:
-    """Цифры шкалы чипа: {used, idle_gate, threshold}. Нет данных — None.
+def _bar_numbers(session_id: str | None, exact: int | None = None,
+                 tail: dict | None = None) -> dict | None:
+    """Цифры шкалы чипа: {used, idle_gate, threshold} + режим хвоста.
 
     Шкала — от 0 до порога ядра (не до окна: окно показывает сам Hermes).
-    JS только рисует, не считает.
+    JS только рисует, не считает. ``tail`` — готовый результат
+    ``_tail_info``, чтобы опрос не искал живой агент второй раз.
     """
     if not session_id:
         return None
     try:
+        ti = tail if tail is not None else _tail_info(session_id)
         size, gate = _panel_context(session_id, exact=exact)
+        if ti and ti.get("gate"):
+            gate = ti["gate"]
         if size is None or not gate:
             return None
         cfg = _read_config()
@@ -2190,19 +2321,32 @@ def _bar_numbers(session_id: str | None, exact: int | None = None) -> dict | Non
         thr = _live_threshold(window, cfg) if window > 0 else None
         if not thr:
             return None
-        return {"used": int(size), "idle_gate": int(gate), "threshold": int(thr)}
+        out = {"used": int(size), "idle_gate": int(gate), "threshold": int(thr)}
+        if ti:
+            out.update({
+                "tail_mode": ti["mode"],
+                "tail": int(ti["tail"]),
+                "after": int(ti["after"]),
+                "tail_source": ti["source"],
+            })
+        return out
     except Exception:
         return None
 
 
-def _toast_panel(session_id: str | None, exact: int | None = None) -> str:
-    """Короткая панель тоста: состояние + деньги. Детали — в /idle-compact.
+def _toast_panel(session_id: str | None, exact: int | None = None,
+                 tail: dict | None = None) -> str:
+    """Короткая панель тоста: состояние, режим хвоста, деньги.
 
     Контекст в цифрах не показываем: его показывает сам Hermes.
+    ``tail`` — готовый результат ``_tail_info`` (не искать агент второй раз).
     """
     try:
         state = "No measurements yet"
         size, gate = _panel_context(session_id, exact=exact)
+        ti = tail if tail is not None else _tail_info(session_id)
+        if ti and ti.get("gate"):
+            gate = ti["gate"]
         if _core_record(session_id or "") is not None:
             state = "Core owns it — standing by"
         elif size is not None and gate:
@@ -2228,7 +2372,16 @@ def _toast_panel(session_id: str | None, exact: int | None = None) -> str:
             money += f" · paid {stats['plus_n']} · wasted {stats['waste_n']}"
             if stats["unmeasured_n"] > 0:
                 money += f" · {stats['unmeasured_n']} uncounted"
-        return state if not money else f"{state}\n{money}"
+        lines = [state]
+        if ti:
+            row = (f"tail: {ti['mode']} · {_fmt_k(ti['tail'])} kept verbatim → "
+                   f"{_fmt_k(ti['after'])} after compaction")
+            if gate:
+                row += f" · gate {_fmt_k(gate)} of {_fmt_k(ti['threshold'])}"
+            lines.append(row)
+        if money:
+            lines.append(money)
+        return "\n".join(lines)
     except Exception as exc:
         return f"idle-compact: status failed ({exc})"
 
@@ -2311,6 +2464,12 @@ def _cmd_debug(session_id: str | None = None) -> str:
         f"gate: share {ratio:g} × {base} · window {model or '?'}={window or '?'} (cache) · "
         f"tokens {gate if gate else '?'}"
     )
+    ti = _tail_info(session_id)
+    if ti:
+        lines.append(
+            f"tail: {ti['mode']} · budget {ti['tail']} · summary {ti['summary']} · "
+            f"after {ti['after']} · source {ti['source']}"
+        )
     stats = _ledger_stats()
     if stats is None:
         lines.append("ledger: unreadable")

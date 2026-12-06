@@ -312,8 +312,10 @@ class TestRpcStatus(StatusBase):
         payload = seen.get("payload") or {}
         self.assertEqual(payload.get("chip"), "~290K left")
         self.assertIn("Below gate", payload.get("panel", ""))
-        self.assertEqual(payload.get("bar"),
-                         {"used": 10000, "idle_gate": 300000, "threshold": 500000})
+        bar = payload.get("bar") or {}
+        self.assertEqual(bar.get("used"), 10000)
+        self.assertEqual(bar.get("idle_gate"), 300000)
+        self.assertEqual(bar.get("threshold"), 500000)
         self.assertEqual(payload.get("session_id"), "s1")
         self.assertEqual(payload.get("session_key"), "s1")
         self.assertEqual(payload.get("agent_session_id"), "s1")
