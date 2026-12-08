@@ -550,8 +550,58 @@ def scan_candidates() -> list[dict]:
 # Планировщик таймеров
 # ---------------------------------------------------------------------------
 
-_timers: dict[str, threading.Timer] = {}
-_timers_lock = threading.Lock()
+_SCHED_KEY = "_idle_compact_scheduler"
+
+
+class _Scheduler:
+    """Состояние планировщика на процесс, а не на модуль.
+
+    Хранится в `sys.modules`, поэтому переживает повторную загрузку плагина:
+    иначе `_timers` создавался заново, а таймеры прошлого экземпляра жили дальше
+    и стреляли по своим срокам (реальный случай: выстрел на 147 с раньше
+    дедлайна, две загрузки за 27 с).
+    """
+
+    __slots__ = ("timers", "lock", "watchdog", "gen")
+
+    def __init__(self) -> None:
+        self.timers: dict[str, threading.Timer] = {}
+        self.lock = threading.RLock()
+        self.watchdog: threading.Thread | None = None
+        self.gen = 0
+
+
+def _sched() -> "_Scheduler":
+    reg = sys.modules.get(_SCHED_KEY)
+    if reg is None:
+        reg = _Scheduler()
+        sys.modules[_SCHED_KEY] = reg
+    return reg  # type: ignore[return-value]
+
+
+_scheduler = _sched()
+_timers: dict[str, threading.Timer] = _scheduler.timers
+_timers_lock = _scheduler.lock
+
+
+def _reset_scheduler() -> None:
+    """Погасить таймеры прошлого экземпляра модуля и поднять поколение.
+
+    При повторной загрузке плагина таймеры старого экземпляра остаются жить и
+    стреляют по своим срокам (реальный случай: выстрел на 147 с раньше текущего
+    дедлайна после двух загрузок за 27 с). Сторож прошлого экземпляра увидит
+    новое поколение и выйдет сам.
+    """
+    reg = _sched()
+    with reg.lock:
+        for sid, t in list(reg.timers.items()):
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        reg.timers.clear()
+    reg.gen += 1
+    logger.info("idle-compact: планировщик сброшен, экземпляр %d", reg.gen)
 
 # ---------------------------------------------------------------------------
 # Guard от двойного сжатия: ядро сжало — мы пропускаем
@@ -824,11 +874,31 @@ def _remember(session_id: str, deadline: float, stamp: float, model: str) -> Non
         _save_pending(state)
 
 
-def _forget(session_id: str) -> None:
+def _forget(session_id: str, stamp: float | None = None) -> None:
+    """Снять дедлайн из файла состояния.
+
+    ``stamp`` — штамп выстрела, который просит снять. Запись новее штампа
+    принадлежит более свежему взводу (другой ход, другой экземпляр модуля),
+    её удалять нельзя: иначе протухший выстрел стирает актуальное ожидание.
+    """
     with _pending_guard():
         state = _load_pending()
-        if state.pop(session_id, None) is not None:
-            _save_pending(state)
+        entry = state.get(session_id)
+        if entry is None:
+            return
+        if stamp is not None:
+            try:
+                mine = float(entry.get("stamp") or 0)
+                if mine > float(stamp) + 0.5:
+                    logger.info(
+                        "idle-compact: дедлайн %s новее выстрела (%.0f > %.0f) — оставляю",
+                        session_id, mine, float(stamp),
+                    )
+                    return
+            except Exception:
+                pass
+        state.pop(session_id, None)
+        _save_pending(state)
 
 
 def _resident(session_id: str):
@@ -1067,6 +1137,40 @@ def _estimate_history(comp, session_id: str) -> int | None:
 
 
 def _fire(session_id: str, stamp: float, model: str, ctx=None) -> None:
+    # Диагностика: каждый выстрел виден целиком — с дедлайном и опозданием.
+    entry = {}
+    try:
+        with _pending_guard():
+            entry = (_load_pending() or {}).get(session_id) or {}
+    except Exception:
+        entry = {}
+    try:
+        deadline = float(entry.get("deadline") or 0)
+    except Exception:
+        deadline = 0.0
+    logger.info(
+        "idle-compact ВЫСТРЕЛ: session=%s pid=%s экземпляр=%s дедлайн=%s опоздание=%+.0fс",
+        session_id, os.getpid(), _sched().gen,
+        time.strftime("%H:%M:%S", time.localtime(deadline)) if deadline else "n/a",
+        (time.time() - deadline) if deadline else 0.0,
+    )
+    if entry:
+        try:
+            entry_stamp = float(entry.get("stamp") or 0)
+        except Exception:
+            entry_stamp = 0.0
+        # Протухший выстрел не имеет права ни гасить свежий таймер, ни стирать
+        # свежий дедлайн: он принадлежит прошлому взводу.
+        if entry_stamp and float(stamp or 0) + 0.5 < entry_stamp:
+            logger.info(
+                "idle-compact: выстрел устарел (штамп %.0f < свежий %.0f) — пропуск, ожидание сохранено",
+                float(stamp or 0), entry_stamp,
+            )
+            return
+        _owner = int(entry.get("pid") or 0)
+        if _owner and _owner != os.getpid() and _pid_alive(_owner):
+            logger.info("idle-compact: дедлайн держит чужой pid %s — пропуск", _owner)
+            return
     with _timers_lock:
         _timers.pop(session_id, None)
     # Guard: ядро сжало сессию после взвода таймера — пропускаем, не глядя
@@ -1075,25 +1179,32 @@ def _fire(session_id: str, stamp: float, model: str, ctx=None) -> None:
     if rec is not None and rec[0] > stamp:
         logger.info("idle-compact: session %s compacted by core, skip", session_id)
         return
-    # Чужой дедлайн (другого процесса) не трогаем: его разбудит владелец.
-    try:
-        with _pending_guard():
-            _entry = (_load_pending() or {}).get(session_id) or {}
-        _owner = int(_entry.get("pid") or 0)
-        if _owner and _owner != os.getpid() and _pid_alive(_owner):
-            return
-    except Exception:
-        pass
-    _forget(session_id)
+    _forget(session_id, stamp=stamp)
     try:
         row = _session_row(session_id)
         if not row:
+            logger.info("idle-compact: session %s нет строки в БД — пропуск", session_id)
             return
         if _is_machine_source(row.get("source")):
+            logger.info(
+                "idle-compact: session %s source=%r машинный — пропуск",
+                session_id, row.get("source"),
+            )
             return
         last_ts = row.get("last_activity_at") or 0
         if last_ts > stamp:
-            logger.info("idle-compact: session %s active again, skip", session_id)
+            # Сессия жила после взвода. Ожидание не теряем: отсчитываем заново
+            # от текущего момента, иначе после молчания дедлайна больше нет
+            # (реальный случай: сессия осталась несжатой до следующего хода).
+            try:
+                delay = _delay_for_model(model, session_id, window_s=_window_left_for(session_id))
+                _schedule(session_id, model, delay, ctx)
+                logger.info(
+                    "idle-compact: session %s active again — таймер перевзведён на %.0fс",
+                    session_id, delay,
+                )
+            except Exception:
+                logger.exception("idle-compact: перевзвод не удался для %s", session_id)
             return
         # Гейт: сначала живой порог компрессора (покрывает и ratio-only режим
         # без threshold_tokens), иначе грубая оценка по config.yaml.
@@ -1139,9 +1250,12 @@ def _fire(session_id: str, stamp: float, model: str, ctx=None) -> None:
         # Только тёплым. Без скидки в 15 раз сжатие — работа ядра, а не наша:
         # после его чистки префикс другой и кеша на него нет.
         if not _cache_warm_now(agent_live):
+            _wleft = _window_left_for(session_id)
             logger.info(
-                "idle-compact: session %s кеш уже не тёплый — не сжимаю (это делает ядро)",
-                session_id,
+                "idle-compact: session %s кеш уже не тёплый — не сжимаю (это делает ядро); "
+                "агент=%s size=%d floor=%d окно_ядра=%s",
+                session_id, "найден" if agent_live is not None else "не найден",
+                size, floor, f"{_wleft:.0f}с" if _wleft is not None else "n/a",
             )
             return
         if DRY_RUN or not WRITE_ENABLED or (ALLOWLIST and session_id not in ALLOWLIST):
@@ -1313,6 +1427,40 @@ def _arm_engine(session_id: str) -> None:
     begin(cap, route)
 
 
+def _warm_body(session_id: str):
+    """Тело последнего реального запроса и маршрут. Нет захвата — (None, {}).
+
+    Без тела префикс не совпадёт с кешем провайдера, поэтому тёплого сжатия не
+    будет: вызывающая сторона обязана выйти, а не идти штатным холодным путём.
+    """
+    cfg = _capture_for(session_id)
+    return (cfg or {}).get("body"), (cfg or {})
+
+
+def _schedule(session_id: str, model: str, delay: float, ctx=None) -> float:
+    """Поставить таймер сессии, заменив предыдущий. Возвращает штамп взвода.
+
+    Один вход для всех взводов: новое сообщение, перевзвод после «active again»
+    и ретрай после занятости. Старый таймер гасится здесь же, поэтому на сессию
+    всегда один живой таймер в этом экземпляре.
+    """
+    stamp = time.time()
+    delay = max(1.0, float(delay))
+    with _timers_lock:
+        old = _timers.pop(session_id, None)
+        if old is not None:
+            try:
+                old.cancel()
+            except Exception:
+                pass
+        t = threading.Timer(delay, _fire, args=(session_id, stamp, model, ctx))
+        t.daemon = True
+        _timers[session_id] = t
+        t.start()
+    _remember(session_id, stamp + delay, stamp, model)
+    return stamp
+
+
 def _on_session_end(session_id: str = "", **kwargs) -> None:
     if not session_id:
         return
@@ -1330,21 +1478,12 @@ def _on_session_end(session_id: str = "", **kwargs) -> None:
     model = row.get("model") or ""
     cfg = _read_config()  # один парс на вызов хука — дальше только проброс
     delay = _delay_for_model(model, session_id, cfg, window_s=_window_left_for(session_id))
-    stamp = time.time()
     try:
         from contextvars import copy_context
         ctx = copy_context()  # секретный scope хода — нужен worker'у для API-ключей
     except Exception:
         ctx = None
-    with _timers_lock:
-        old = _timers.pop(session_id, None)
-        if old is not None:
-            old.cancel()
-        t = threading.Timer(delay, _fire, args=(session_id, stamp, model, ctx))
-        t.daemon = True
-        _timers[session_id] = t
-        t.start()
-    _remember(session_id, stamp + delay, stamp, model)
+    _schedule(session_id, model, delay, ctx)
     gate = _live_gate(session_id=session_id, cfg=cfg, model=model)
     _window_s = _window_left_for(session_id)
     logger.info(
@@ -1471,6 +1610,7 @@ def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
             logger.info("idle-compact: no resident agent for %s, skip", session_id)
             return
     if not getattr(agent, "compression_enabled", False):
+        logger.info("idle-compact: session %s compression_enabled=0 — пропуск", session_id)
         return
     if getattr(agent, "api_mode", "") == "codex_app_server":
         logger.info("idle-compact: session %s api_mode=codex_app_server, skip", session_id)
@@ -1480,13 +1620,20 @@ def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
         return
     comp = getattr(agent, "context_compressor", None)
     if comp is None:
+        logger.info("idle-compact: session %s нет context_compressor — пропуск", session_id)
         return
     if getattr(comp, "awaiting_real_usage_after_compression", False):
+        logger.info(
+            "idle-compact: session %s ждёт реального usage после сжатия — пропуск", session_id
+        )
         return
     cd = getattr(comp, "get_active_compression_failure_cooldown", None)
     try:
         if callable(cd) and cd():
-            logger.info("idle-compact: session %s compressor cooldown, skip", session_id)
+            logger.info(
+                "idle-compact: session %s cooldown компрессора — повтор через 120с", session_id
+            )
+            _schedule(session_id, model, 120.0, ctx)
             return
     except Exception:
         logger.info("idle-compact: session %s cooldown check failed, skip", session_id)
@@ -1548,27 +1695,31 @@ def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
                 kwargs["commit_fence"] = fence
 
             def run() -> None:
-                # Включаем warm-путь: префикс = последний реальный запрос сессии.
+                # Только тёплым: без захвата последнего реального запроса префикс
+                # не совпадёт с кешем, и сжатие уйдёт в штатный aux за полную цену.
                 engine = getattr(agent, "context_compressor", None)
                 warm_on = False
-                cfg = _capture_for(session_id)
-                if engine is not None and hasattr(engine, "begin_warm"):
-                    try:
-                        engine.begin_warm(
-                            (cfg or {}).get("body"),
-                            {
-                                "base_url": (cfg or {}).get("base_url") or getattr(agent, "base_url", ""),
-                                "api_mode": (cfg or {}).get("api_mode") or getattr(agent, "api_mode", ""),
-                                "api_key": getattr(agent, "api_key", ""),
-                                "session_id": session_id,
-                                "provider": getattr(agent, "provider", ""),
-                            },
-                        )
-                        warm_on = True
-                        if not cfg:
-                            logger.info("idle-compact: warm без захвата — сжатие пойдёт через aux")
-                    except Exception:
-                        logger.debug("idle-compact: begin_warm failed", exc_info=True)
+                body, cfg = _warm_body(session_id)
+                if not body or engine is None or not hasattr(engine, "begin_warm"):
+                    logger.info(
+                        "idle-compact: session %s нет захвата запроса — тёплый путь невозможен, не сжимаю",
+                        session_id,
+                    )
+                    return
+                try:
+                    engine.begin_warm(
+                        body,
+                        {
+                            "base_url": (cfg or {}).get("base_url") or getattr(agent, "base_url", ""),
+                            "api_mode": (cfg or {}).get("api_mode") or getattr(agent, "api_mode", ""),
+                            "api_key": getattr(agent, "api_key", ""),
+                            "session_id": session_id,
+                            "provider": getattr(agent, "provider", ""),
+                        },
+                    )
+                    warm_on = True
+                except Exception:
+                    logger.debug("idle-compact: begin_warm failed", exc_info=True)
                 try:
                     try:
                         agent._compress_context(messages, "", **kwargs)
@@ -1673,59 +1824,86 @@ def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
 
 
 def _restore_pending() -> None:
-    """Восстанавливаем таймеры, пережившие reload: дожидаемся остатка срока."""
-    state = _load_pending()
+    """Восстанавливаем таймеры, пережившие reload: дожидаемся остатка срока.
+
+    Файл под гардом только читается. Удаляются лишь записи, которые этот
+    процесс счёл мусором, и только если их не пересоздали за это время:
+    раньше рестор сохранял «только свои» таймеры и стирал дедлайны другого
+    живого хоста (gateway/desktop).
+    """
+    with _pending_guard():
+        state = _load_pending()
     if not state:
         return
     now = time.time()
-    restored = dropped = 0
+    restored = dropped = skipped_foreign = 0
+    drop: set[str] = set()
     for session_id, entry in list(state.items()):
         try:
             deadline = float(entry.get("deadline") or 0)
             stamp = float(entry.get("stamp") or 0)
             model = str(entry.get("model") or "")
         except Exception:
+            drop.add(session_id)
             dropped += 1
             continue
         if deadline <= 0 or stamp <= 0:
+            drop.add(session_id)
             dropped += 1
+            continue
+        owner = int(entry.get("pid") or 0)
+        if owner and owner != os.getpid() and _pid_alive(owner):
+            # Запись чужого живого процесса: свой таймер ей не нужен.
+            skipped_foreign += 1
             continue
         row = _session_row(session_id)
         # Сессия исчезла/закрыта/не human — забываем
         if not row or _is_machine_source(row.get("source")) or row.get("ended_at"):
+            drop.add(session_id)
             dropped += 1
             continue
-        # Уже был активный ход после нашего таймера — ждать нечего
+        # Ход был после взвода: не теряем ожидание, а отсчитываем заново.
         if (row.get("last_activity_at") or 0) > stamp:
-            dropped += 1
+            try:
+                delay = _delay_for_model(model, session_id)
+                _schedule(session_id, model, delay, None)
+                restored += 1
+            except Exception:
+                logger.exception("idle-compact: restore re-arm failed for %s", session_id)
             continue
         # Дедлайн просрочен настолько, что кеш всё равно мёртв (реальный случай:
         # рестарт через 2.5 часа после дедлайна, сжатие ушло холодным).
         # Сжимать по такой метке бессмысленно — это сделает ядро при возврате.
         ttl = _delay_for_model(model, session_id)
         if now - deadline > policy.watchdog_grace(ttl):
+            drop.add(session_id)
             dropped += 1
             continue
         delay = max(0.0, deadline - now)
-        with _timers_lock:
-            old = _timers.pop(session_id, None)
-            if old is not None:
-                old.cancel()
-            t = threading.Timer(delay, _fire, args=(session_id, stamp, model, None))
-            t.daemon = True
-            _timers[session_id] = t
-            t.start()
+        _schedule(session_id, model, delay, None)
         restored += 1
         logger.info(
             "idle-compact: restored timer %.0fs for session %s model %s",
             delay, session_id, model,
         )
-    fresh = {sid: e for sid, e in state.items()
-             if sid in _timers}
-    if dropped or len(fresh) != len(state):
-        _save_pending(fresh)
+    if drop:
+        with _pending_guard():
+            current = _load_pending()
+            for sid in drop:
+                cur = current.get(sid)
+                if cur is None:
+                    continue
+                try:
+                    if float(cur.get("stamp") or 0) > float((state.get(sid) or {}).get("stamp") or 0) + 0.5:
+                        continue  # успели пересоздать — не наше дело
+                except Exception:
+                    pass
+                current.pop(sid, None)
+            _save_pending(current)
     logger.info(
-        "idle-compact: pending restore done — restored %s, dropped %s", restored, dropped)
+        "idle-compact: pending restore done — restored %s, dropped %s, чужих %s",
+        restored, dropped, skipped_foreign,
+    )
 
 
 # Захваченные запросы: session_id -> {"body": payload, "model", "base_url", "api_mode"}
@@ -1843,9 +2021,6 @@ def _capture_for(session_id: str) -> dict | None:
         return entry
 
 
-_watchdog_started = False
-
-
 def _sweep_due() -> int:
     """Сработать по всем просроченным дедлайнам. Возвращает число запусков.
 
@@ -1885,8 +2060,12 @@ def _sweep_due() -> int:
 
 
 def _watchdog() -> None:
+    my_gen = _sched().gen
     while True:
         time.sleep(30)
+        if _sched().gen != my_gen:
+            logger.info("idle-compact: часовой прошлого экземпляра остановлен")
+            return
         try:
             _sweep_due()
         except Exception:
@@ -1899,15 +2078,8 @@ def _boot_async() -> None:
 
     def _run() -> None:
         time.sleep(2)
-        try:
-            from gateway.run import _gateway_runner_ref
-        except Exception:
-            return
-        try:
-            if _gateway_runner_ref() is None:
-                return
-        except Exception:
-            return
+        # Раньше здесь требовался gateway-runner, и процесс без него (serve,
+        # Desktop) не восстанавливал таймеры вовсе, хотя записи в pending писал.
         try:
             _restore_pending()
         except Exception:
@@ -1921,11 +2093,12 @@ def _boot_async() -> None:
 
 
 def _start_watchdog() -> None:
-    global _watchdog_started
-    if _watchdog_started:
+    reg = _sched()
+    t = reg.watchdog
+    if t is not None and t.is_alive():
         return
-    _watchdog_started = True
     t = threading.Thread(target=_watchdog, name="idle-compact-watchdog", daemon=True)
+    reg.watchdog = t
     t.start()
     logger.info("idle-compact: часовой запущен (проверка раз в 30 сек)")
 
@@ -2500,6 +2673,11 @@ def _plugin_version() -> str:
 
 def register(ctx) -> None:
     """Точка входа плагина: движок, хук конца хода и хук захвата запроса."""
+    # Повторная загрузка плагина не должна оставлять таймеры прошлого экземпляра.
+    try:
+        _reset_scheduler()
+    except Exception:
+        logger.exception("idle-compact: scheduler reset failed")
     # Свой контекст-движок: штатный компрессор + warm-путь суммирования.
     # Если не удастся зарегистрировать — плагин продолжит работать как раньше (aux-путь).
     global _WARM_ENGINE, _STATUS_VERSION
