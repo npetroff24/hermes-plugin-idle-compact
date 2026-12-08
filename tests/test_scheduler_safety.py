@@ -93,6 +93,23 @@ class TestDeadlineSafety(unittest.TestCase):
         self.assertTrue(holder.get("cancelled"))
         self.assertNotIn(SID, mod._timers)
 
+    def test_watchdog_grace_comes_from_record_not_recompute(self):
+        # Дедлайн просрочен на 3 часа при намеренной задержке 27 минут.
+        # Проверка просрочки обязана считать от этой задержки, иначе она
+        # пересчитывает политику заново и попутно пишет ложное предупреждение
+        # «поднимите idle_ttl_secs» (реальный случай 18:30:27).
+        mod = self._mod()
+        now = time.time()
+        stamp = now - 3 * 3600 - 1620
+        self._write_pending(mod, deadline=stamp + 1620, stamp=stamp)
+        with self.assertLogs("ic_sched_" + str(id(self)), level="INFO") as logs:
+            mod._sweep_due()
+        self.assertFalse(
+            any("idle_ttl_secs" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertNotIn(SID, self._read_pending())
+
     def test_warm_body_requires_capture(self):
         mod = self._mod()
         mod._capture_for = lambda sid: {}  # type: ignore[attr-defined]

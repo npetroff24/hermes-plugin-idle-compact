@@ -1893,7 +1893,7 @@ def _restore_pending() -> None:
         # Дедлайн просрочен настолько, что кеш всё равно мёртв (реальный случай:
         # рестарт через 2.5 часа после дедлайна, сжатие ушло холодным).
         # Сжимать по такой метке бессмысленно — это сделает ядро при возврате.
-        ttl = _delay_for_model(model, session_id)
+        ttl = max(0.0, deadline - stamp) if stamp else 0.0
         if now - deadline > policy.watchdog_grace(ttl):
             drop.add(session_id)
             dropped += 1
@@ -2064,7 +2064,10 @@ def _sweep_due() -> int:
             stamp = float(entry.get("stamp") or 0)
             model = str(entry.get("model") or "")
             deadline = float(entry.get("deadline") or 0)
-            ttl = _delay_for_model(model, sid)
+            # Намеренная задержка уже записана (дедлайн минус штамп). Пересчёт
+            # по текущей политике давал бы другое число и попутно съедал
+            # одноразовое предупреждение на модель, которого никто не просил.
+            ttl = max(0.0, deadline - stamp) if stamp else 0.0
             # Совсем старые дедлайны не трогаем: кеш давно мёртв, сожмёт ядро при возврате.
             if now - deadline > policy.watchdog_grace(ttl):
                 _forget(sid)
