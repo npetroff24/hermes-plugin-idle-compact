@@ -28,26 +28,17 @@ class TestEvictCap(unittest.TestCase):
         mod._home = lambda: Path(tmp.name)  # type: ignore[attr-defined]
         return mod
 
-    def test_unknown_window_caps_at_assumed_30_minutes(self):
+    def test_default_evict_caps_deepseek(self):
         mod = self._mod_with_config("compression:\n  threshold_tokens: 100000\n")
         self.assertEqual(mod._evict_ttl(), 3600.0)
-        # Окно ядра неизвестно -> считаем 30 минут: 1800 - 180 = 1620.
-        # Режет и TTL провайдера (5070), и выселение (3570): выстрел дальше
-        # 27 минут попадает в уже холодный кеш (реальный случай 59:30).
-        self.assertAlmostEqual(mod._delay_for_model("deepseek-v4.1-flash"), 1620.0)
+        # min(5100, 3600) - 30 = 3570: раньше выселения, позже старого 3240.
+        self.assertAlmostEqual(mod._delay_for_model("deepseek-v4.1-flash"), 3570.0)
 
-    def test_zero_window_is_treated_as_unknown(self):
-        mod = self._mod_with_config("compression:\n  threshold_tokens: 100000\n")
-        # 0 значит «окно ядра кончилось»: планировать по нему нельзя.
-        self.assertAlmostEqual(
-            mod._delay_for_model("deepseek-v4.1-flash", window_s=0.0), 1620.0)
-
-    def test_raised_evict_unlocks_deepseek_with_known_window(self):
+    def test_raised_evict_unlocks_deepseek(self):
         mod = self._mod_with_config("agent:\n  agent_cache:\n    idle_ttl_secs: 5400\n")
         self.assertEqual(mod._evict_ttl(), 5400.0)
-        # Окно известно и большое: min(5100, 5400, 5400) - 30 = 5070.
-        self.assertAlmostEqual(
-            mod._delay_for_model("deepseek-v4.1-flash", window_s=5400.0), 5070.0)
+        # min(5100, 5400) - 30 = 5070: полный TTL провайдера минус запас.
+        self.assertAlmostEqual(mod._delay_for_model("deepseek-v4.1-flash"), 5070.0)
 
     def test_short_models_unaffected(self):
         mod = self._mod_with_config("agent:\n  agent_cache:\n    idle_ttl_secs: 5400\n")
@@ -72,16 +63,15 @@ class TestEvictCap(unittest.TestCase):
 
     def test_evict_cap_warns_once(self):
         mod = self._mod_with_config("compression:\n  threshold_tokens: 100000\n")
-        # Окно известно и больше выселения: режет именно выселение (3570).
         with self.assertLogs("ic_under_test", level="WARNING") as logs:
-            mod._delay_for_model("deepseek-v4.1-flash", window_s=5000.0)
+            mod._delay_for_model("deepseek-v4.1-flash")
         self.assertTrue(
             any("idle_ttl_secs" in line for line in logs.output),
             logs.output,
         )
         # Второй вызов молчит — подсказка одноразовая.
         with self.assertNoLogs("ic_under_test", level="WARNING"):
-            mod._delay_for_model("deepseek-v4.1-flash", window_s=5000.0)
+            mod._delay_for_model("deepseek-v4.1-flash")
 
 
 if __name__ == "__main__":

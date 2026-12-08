@@ -23,12 +23,13 @@ def load_init():
     return mod
 
 
-def _window(confidence="declared", remaining=1700.0):
+def _window(confidence="declared", remaining=1700.0, tier="30m"):
     end = time.time() + remaining
     return types.SimpleNamespace(
         confidence=confidence,
         guaranteed_until=end,
         estimated_until=end,
+        tier=tier,
     )
 
 
@@ -63,9 +64,14 @@ class TestWarmOnly(unittest.TestCase):
         self.assertIsNotNone(left)
         self.assertAlmostEqual(left, 1700.0, delta=5)
 
-    def test_window_remaining_past_end_is_zero(self):
-        self._install(_window(remaining=-30.0), warm=False)
-        self.assertEqual(self.mod._core_window_remaining(object()), 0.0)
+    def test_window_remaining_past_end_uses_core_tier(self):
+        # Протухшая запись прошлого хода: остаток 0 -> длина тира ядра 30 минут.
+        self._install(_window(remaining=-30.0, tier="30m"), warm=True)
+        self.assertEqual(self.mod._core_window_remaining(object()), 1800.0)
+
+    def test_window_remaining_past_end_without_tier_is_unknown(self):
+        self._install(_window(remaining=-30.0, tier=None), warm=False)
+        self.assertIsNone(self.mod._core_window_remaining(object()))
 
     def test_assumed_window_not_trusted(self):
         self._install(_window(confidence="assumed", remaining=1700.0), warm=True)

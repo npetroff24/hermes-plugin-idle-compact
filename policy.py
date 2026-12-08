@@ -86,11 +86,6 @@ CORE_COMMIT_MARGIN_S = 180.0
 #: Минимальная пауза: ниже некуда — бессмысленно ставить таймер раньше.
 MIN_DELAY_S = 60.0
 
-#: Окно чистки кеша ядра, когда своё окно неизвестно: самый короткий известный
-#: тик — 30 минут. Дальше него таймер не ставим: иначе выстрел попадает в уже
-#: холодный кеш (реальный случай: 59:30 при окне 30 минут, кеш мёртв).
-ASSUMED_CORE_WINDOW_S = 1800.0
-
 
 def schedule_delay_for(model: str, evict_ttl: float, window_s: float | None = None) -> float:
     """Пауза до фонового сжатия: самый ранний из трёх сроков минус его запас.
@@ -106,11 +101,6 @@ def schedule_delay_for(model: str, evict_ttl: float, window_s: float | None = No
     ]
     if window_s is not None and window_s > 0:
         limits.append(float(window_s) - CORE_COMMIT_MARGIN_S)
-    else:
-        # 0 — ядро уже зафиксировало конец окна, None — данных нет. В обоих
-        # случаях своё окно неизвестно, поэтому держимся самого короткого тика
-        # ядра: ставить дальше него значит стрелять в холодный кеш.
-        limits.append(ASSUMED_CORE_WINDOW_S - CORE_COMMIT_MARGIN_S)
     return max(MIN_DELAY_S, min(limits))
 
 

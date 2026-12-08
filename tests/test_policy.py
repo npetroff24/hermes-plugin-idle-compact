@@ -69,28 +69,18 @@ class TestPolicyValues(unittest.TestCase):
 
     def test_schedule_delay_is_capped_by_eviction(self):
         p = _policy()
-        # Окно известно и больше выселения — режет выселение (3600 - 30).
-        self.assertAlmostEqual(p.schedule_delay_for("deepseek-v4.1-flash", 3600.0, 5000.0),
+        self.assertAlmostEqual(p.schedule_delay_for("deepseek-v4.1-flash", 3600.0), 3600.0 - p.SCHEDULE_MARGIN_S)
+        self.assertAlmostEqual(p.schedule_delay_for("claude-sonnet", 3600.0), 300 - p.SCHEDULE_MARGIN_S)
+
+    def test_unknown_window_uses_only_known_deadlines(self):
+        p = _policy()
+        # Окна нет — решает самый короткий из известных сроков (TTL модели и выселение).
+        # Подставлять выдуманное окно тут нельзя: это делается уровнем выше,
+        # где живут часы ядра и их тир.
+        self.assertAlmostEqual(p.schedule_delay_for("deepseek-v4.1-flash", 3600.0, None),
                                3600.0 - p.SCHEDULE_MARGIN_S)
-        self.assertAlmostEqual(p.schedule_delay_for("claude-sonnet", 3600.0, 5000.0),
-                               300 - p.SCHEDULE_MARGIN_S)
-
-    def test_unknown_window_falls_back_to_assumed_core_window(self):
-        p = _policy()
-        # Окно неизвестно (None) или уже кончилось (0) — считаем 30 минут.
-        for window in (None, 0.0, -5.0):
-            self.assertAlmostEqual(
-                p.schedule_delay_for("deepseek-v4.1-flash", 3600.0, window),
-                1800.0 - p.CORE_COMMIT_MARGIN_S,
-                msg=f"window={window!r}",
-            )
-
-    def test_short_eviction_still_binds_before_assumed_window(self):
-        p = _policy()
-        # Выселение через 15 минут короче допущения — оно и режет.
-        self.assertAlmostEqual(
-            p.schedule_delay_for("deepseek-v4.1-flash", 900.0, None),
-            900.0 - p.SCHEDULE_MARGIN_S)
+        self.assertAlmostEqual(p.schedule_delay_for("deepseek-v4.1-flash", 3600.0, 0.0),
+                               3600.0 - p.SCHEDULE_MARGIN_S)
 
     def test_schedule_delay_is_capped_by_core_window(self):
         p = _policy()

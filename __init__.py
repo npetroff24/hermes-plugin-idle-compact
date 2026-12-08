@@ -403,7 +403,17 @@ def _core_window_remaining(agent) -> float | None:
         end = getattr(w, "estimated_until", None)
         if end is None:
             return None
-        return max(0.0, float(end) - time.time())
+        left = float(end) - time.time()
+        if left > 0:
+            return left
+        # Остаток нулевой: часы ядра ещё держат запись прошлого хода, а не
+        # говорят «окна нет». Следующий запрос откроет окно заново, поэтому
+        # берём длину тира — собственное значение ядра (5m/30m/1h/12h).
+        # Иначе планировщик уходил на выселение (59:30) и стрелял в мёртвый кеш.
+        from agent.prompt_caching import TTL_SECONDS
+
+        tier = getattr(w, "tier", None)
+        return float(TTL_SECONDS[tier]) if tier in TTL_SECONDS else None
     except Exception:
         return None
 
@@ -467,13 +477,7 @@ def _delay_for_model(model: str, session_id: str | None = None, cfg: dict | None
             window_s - policy.CORE_COMMIT_MARGIN_S
             <= min(model_ttl - policy.SCHEDULE_MARGIN_S, evict - policy.SCHEDULE_MARGIN_S)
         )
-        if window_s is None or window_s <= 0:
-            logger.info(
-                "idle-compact: %s: окно кеша ядра неизвестно — считаем 30 минут, таймер %dс "
-                "(кеш модели %dс, выселение %dс)",
-                model, int(delay), model_ttl, int(evict),
-            )
-        elif by_window:
+        if by_window:
             logger.info(
                 "idle-compact: %s: таймер %dс ограничен окном кеша ядра (%dс минус запас); "
                 "кеш модели %dс, выселение %dс",
