@@ -467,7 +467,13 @@ def _delay_for_model(model: str, session_id: str | None = None, cfg: dict | None
             window_s - policy.CORE_COMMIT_MARGIN_S
             <= min(model_ttl - policy.SCHEDULE_MARGIN_S, evict - policy.SCHEDULE_MARGIN_S)
         )
-        if by_window:
+        if window_s is None or window_s <= 0:
+            logger.info(
+                "idle-compact: %s: окно кеша ядра неизвестно — считаем 30 минут, таймер %dс "
+                "(кеш модели %dс, выселение %dс)",
+                model, int(delay), model_ttl, int(evict),
+            )
+        elif by_window:
             logger.info(
                 "idle-compact: %s: таймер %dс ограничен окном кеша ядра (%dс минус запас); "
                 "кеш модели %dс, выселение %dс",
