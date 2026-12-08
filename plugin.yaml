@@ -1,5 +1,5 @@
 name: idle-compact
-version: 0.9.61
+version: 0.9.62
 description: "Hermes compresses the context cold — full price. This plugin does the same warm: 10–50× cheaper and faster. It also compacts while you are away, so it saves both money and time."
 author: "npetroff24"
 kind: standalone

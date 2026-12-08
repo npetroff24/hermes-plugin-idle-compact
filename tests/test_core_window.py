@@ -3,7 +3,8 @@
 Реальный случай 17:30:02: после перезапуска gateway агент создан заново,
 часы ядра ещё держали запись прошлого хода, остаток вышел 0. Планировщик
 отбросил ноль и ушёл на выселение — таймер 59:30, то есть за пределы
-30-минутного окна. Правильно: взять длину тира у самого ядра.
+30 минут, после которых ядро ломает кеш. Правильно: взять этот срок из
+записи самого ядра, он от времени не зависит.
 """
 import importlib.util
 import sys
@@ -51,18 +52,18 @@ class TestCoreWindowRemaining(unittest.TestCase):
         left = mod._core_window_remaining(object())
         self.assertTrue(880 <= left <= 900, left)
 
-    def test_stale_window_uses_core_tier_length(self):
+    def test_stale_window_uses_core_break_interval(self):
         mod = self._mod()
-        # Запись прошлого хода: остаток 0, тир 30 минут -> берём 1800 из ядра.
+        # Запись прошлого хода: остаток 0, срок ядра 30 минут -> берём 1800.
         self._set_window(mod, self._window(time.time() - 3600, tier="30m"))
         self.assertEqual(mod._core_window_remaining(object()), 1800.0)
 
-    def test_stale_window_with_other_tier(self):
+    def test_stale_window_with_other_interval(self):
         mod = self._mod()
         self._set_window(mod, self._window(time.time() - 60, tier="1h"))
         self.assertEqual(mod._core_window_remaining(object()), 3600.0)
 
-    def test_stale_window_without_tier_is_unknown(self):
+    def test_stale_window_without_interval_is_unknown(self):
         mod = self._mod()
         self._set_window(mod, self._window(time.time() - 60, tier=None))
         self.assertIsNone(mod._core_window_remaining(object()))

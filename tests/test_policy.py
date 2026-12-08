@@ -76,7 +76,7 @@ class TestPolicyValues(unittest.TestCase):
         p = _policy()
         # Окна нет — решает самый короткий из известных сроков (TTL модели и выселение).
         # Подставлять выдуманное окно тут нельзя: это делается уровнем выше,
-        # где живут часы ядра и их тир.
+        # где живут часы ядра.
         self.assertAlmostEqual(p.schedule_delay_for("deepseek-v4.1-flash", 3600.0, None),
                                3600.0 - p.SCHEDULE_MARGIN_S)
         self.assertAlmostEqual(p.schedule_delay_for("deepseek-v4.1-flash", 3600.0, 0.0),

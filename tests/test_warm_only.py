@@ -64,8 +64,8 @@ class TestWarmOnly(unittest.TestCase):
         self.assertIsNotNone(left)
         self.assertAlmostEqual(left, 1700.0, delta=5)
 
-    def test_window_remaining_past_end_uses_core_tier(self):
-        # Протухшая запись прошлого хода: остаток 0 -> длина тира ядра 30 минут.
+    def test_window_remaining_past_end_uses_core_break_interval(self):
+        # Устаревшая запись прошлого хода: остаток 0 -> срок ядра 30 минут.
         self._install(_window(remaining=-30.0, tier="30m"), warm=True)
         self.assertEqual(self.mod._core_window_remaining(object()), 1800.0)
 

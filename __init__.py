@@ -406,14 +406,23 @@ def _core_window_remaining(agent) -> float | None:
         left = float(end) - time.time()
         if left > 0:
             return left
-        # Остаток нулевой: часы ядра ещё держат запись прошлого хода, а не
-        # говорят «окна нет». Следующий запрос откроет окно заново, поэтому
-        # берём длину тира — собственное значение ядра (5m/30m/1h/12h).
-        # Иначе планировщик уходил на выселение (59:30) и стрелял в мёртвый кеш.
+        # Запись устарела: её срок кончился раньше (в 17:30 в ней стояло
+        # «кеш тёплый до 16:29»). Но срок, после которого ядро ломает кеш,
+        # записан в той же записи и от времени не зависит — берём его.
+        # Подставлять вместо него жизнь кеша модели и выселение нельзя:
+        # таймер 59:30 приходится уже после поломки кеша.
         from agent.prompt_caching import TTL_SECONDS
 
-        tier = getattr(w, "tier", None)
-        return float(TTL_SECONDS[tier]) if tier in TTL_SECONDS else None
+        interval = TTL_SECONDS.get(str(getattr(w, "tier", "") or ""))
+        if not interval:
+            return None
+        logger.info(
+            "idle-compact: запись часов устарела (кеш был тёплый до %s) — "
+            "беру срок ядра %s (%dс)",
+            time.strftime("%H:%M:%S", time.localtime(float(end))),
+            getattr(w, "tier", ""), int(interval),
+        )
+        return float(interval)
     except Exception:
         return None
 
