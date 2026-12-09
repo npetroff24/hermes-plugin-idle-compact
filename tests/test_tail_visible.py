@@ -66,9 +66,10 @@ class TailVisibleTest(unittest.TestCase):
 
     def test_status_prints_mode_and_firing_band(self):
         ti = {"mode": "legacy", "tail": 188743, "summary": 10000, "after": 198743,
-              "threshold": THRESHOLD, "share": 283115, "source": "engine"}
+              "threshold": THRESHOLD, "share": 283115, "source": "engine",
+              "gate": 680000, "state": "", "reason": "", "gate_source": "engine"}
         with mock.patch.object(self.mod, "_tail_info", return_value=ti), \
-                mock.patch.object(self.mod, "_panel_context", return_value=(500000, 680000)), \
+                mock.patch.object(self.mod, "_panel_context", return_value=500000), \
                 mock.patch.object(self.mod, "_ledger_stats", return_value=None), \
                 mock.patch.object(self.mod, "_panel_watch", return_value=""), \
                 mock.patch.object(self.mod, "_read_config", return_value=CFG):
@@ -80,8 +81,9 @@ class TailVisibleTest(unittest.TestCase):
 
     def test_toast_and_bar_carry_the_mode(self):
         ti = {"mode": "lean", "tail": 25000, "summary": 10000, "after": 35000,
-              "threshold": THRESHOLD, "share": 283115, "source": "engine"}
-        with mock.patch.object(self.mod, "_panel_context", return_value=(400000, 283115)), \
+              "threshold": THRESHOLD, "share": 283115, "source": "engine",
+              "gate": 283115, "state": "", "reason": "", "gate_source": "engine"}
+        with mock.patch.object(self.mod, "_panel_context", return_value=400000), \
                 mock.patch.object(self.mod, "_ledger_stats", return_value=None), \
                 mock.patch.object(self.mod, "_read_config", return_value=CFG), \
                 mock.patch.object(self.mod, "_session_row",

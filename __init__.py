@@ -1595,11 +1595,10 @@ def _on_session_end(session_id: str = "", **kwargs) -> None:
     except Exception:
         ctx = None
     _schedule(session_id, model, delay, ctx)
-    gate = _live_gate(session_id=session_id, cfg=cfg, model=model)
     _window_s = _window_left_for(session_id)
     logger.info(
-        "idle-compact: timer %.0fs for session %s model %s (gate %s | test=%s ttl=%s window=%s)",
-        delay, session_id, model, gate if gate is not None else "n/a",
+        "idle-compact: timer %.0fs for session %s model %s (test=%s ttl=%s window=%s)",
+        delay, session_id, model,
         _test_settings(session_id) or "-", _ttl_for_model(model),
         f"{_window_s:.0f}s" if _window_s is not None else "n/a",
     )
@@ -2410,13 +2409,12 @@ def _rpc_status(params=None, session_id: str | None = None, _exact: bool = True,
         sid = params.get("session_id") or session_id
         exact = _breakdown_size(sid) if _exact else None
         ti = _tail_info(sid, live=bool(_exact))
-        size, gate = _panel_context(sid, exact=exact)
-        if ti and ti.get("gate"):
-            gate = ti["gate"]
+        size = _panel_context(sid, exact=exact)
+        gate = int((ti or {}).get("gate") or 0) or None
         st = (ti or {}).get("state") or ""
-        # Пометка «оценка» только когда неизвестна база anti-thrash:
-        # с записью на диске цифра такая же, как на сжатии.
-        est = " (est)" if not (ti or {}).get("last") else ""
+        # Истинно точное число: только единый расчёт живого движка. Всё, что
+        # считается без головы, обязано носить "(est)".
+        est = "" if (ti or {}).get("gate_source") == "engine" else " (est)"
         if size is not None and gate and size < gate:
             chip = f"{_fmt_k(gate - size)} left{est}"
         elif st == "go" and size is not None and gate:
@@ -2599,9 +2597,8 @@ def _cmd_status(raw_args: str = "", session_id: str | None = None, _exact_size: 
         if stats["last_ts"] > 0:
             lines.append(f"last compaction: {_fmt_ts(stats['last_ts'])}")
     ti = _tail_info(session_id)
-    size, gate = _panel_context(session_id, exact=_exact_size)
-    if ti and ti.get("gate"):
-        gate = ti["gate"]
+    size = _panel_context(session_id, exact=_exact_size)
+    gate = int((ti or {}).get("gate") or 0) or None
     if size is not None:
         src = "core count" if _exact_size else "provider usage"
         ctx = f"current context: {_fmt_k(size)} ({src})"
@@ -2673,9 +2670,8 @@ def _bar_numbers(session_id: str | None, exact: int | None = None,
         return None
     try:
         ti = tail if tail is not None else _tail_info(session_id)
-        size, gate = _panel_context(session_id, exact=exact)
-        if ti and ti.get("gate"):
-            gate = ti["gate"]
+        size = _panel_context(session_id, exact=exact)
+        gate = int((ti or {}).get("gate") or 0) or None
         if size is None or not gate:
             return None
         cfg = _read_config()
@@ -2715,10 +2711,9 @@ def _toast_panel(session_id: str | None, exact: int | None = None,
     """
     try:
         state = "No measurements yet"
-        size, gate = _panel_context(session_id, exact=exact)
+        size = _panel_context(session_id, exact=exact)
         ti = tail if tail is not None else _tail_info(session_id)
-        if ti and ti.get("gate"):
-            gate = ti["gate"]
+        gate = int((ti or {}).get("gate") or 0) or None
         st = (ti or {}).get("state") or ""
         reason = (ti or {}).get("reason") or ""
         if size is not None:
@@ -2769,35 +2764,18 @@ def _toast_panel(session_id: str | None, exact: int | None = None,
         return f"idle-compact: status failed ({exc})"
 
 
-def _panel_context(session_id: str | None, exact: int | None = None) -> tuple[int | None, int | None]:
-    """(текущий размер, порог в токенах) для панели. Нет данных — None.
+def _panel_context(session_id: str | None, exact: int | None = None) -> int | None:
+    """Текущий размер для панели. Порог — только из ``_tail_info``.
 
-    Размер — только замер usage API из кеша. Оценка по символам занижает
-    в 2–3 раза и врёт сторону порога, поэтому фолбэка на неё нет: нет
-    замера — нет строки. ``exact`` — точное число ядра (клик по чипу).
+    Раньше здесь считался второй, упрощённый порог по фейковому компрессору
+    (доля x порог без головы) и все вызывающие моменты заменяли его цифрой
+    ``_tail_info``. Оставлен только размер: вызовы, у которых есть ``ti``,
+    возьмут его ``ti["gate"]`` как раньше.
     """
     if not session_id:
-        return None, None
+        return None
     size = exact if exact else _apply_core_size(session_id, _cached_usage(session_id))
-    if size <= 0:
-        return None, None
-    gate = None
-    try:
-        from types import SimpleNamespace
-
-        cfg = _read_config()
-        model = ""
-        try:
-            row = _session_row(session_id)
-            model = (row or {}).get("model") or ""
-        except Exception:
-            model = ""
-        window = _cached_window(model) if model else 0
-        comp = SimpleNamespace(context_length=window)
-        gate = _live_gate(comp, session_id, cfg)
-    except Exception:
-        gate = None
-    return size, gate
+    return size if size and size > 0 else None
 
 
 def _panel_watch(session_id: str | None) -> str:
@@ -2842,12 +2820,13 @@ def _cmd_debug(session_id: str | None = None) -> str:
             model = ""
         if model:
             window = _cached_window(model)
-    _size, gate = _panel_context(session_id)
+    ti = _tail_info(session_id)
+    _size = _panel_context(session_id)
+    gate = int((ti or {}).get("gate") or 0) or None
     lines.append(
         f"gate: share {ratio:g} × {base} · window {model or '?'}={window or '?'} (cache) · "
         f"tokens {gate if gate else '?'}"
     )
-    ti = _tail_info(session_id)
     if ti:
         lines.append(
             f"tail: {ti['mode']} · budget {ti['tail']} · summary {ti['summary']} · "
