@@ -2408,8 +2408,16 @@ def _rpc_status(params=None, session_id: str | None = None, _exact: bool = True,
         params = params or {}
         sid = params.get("session_id") or session_id
         exact = _breakdown_size(sid) if _exact else None
-        ti = _tail_info(sid, live=bool(_exact))
-        size = _panel_context(sid, exact=exact)
+        live_comp = None
+        if _exact and sid:
+            try:
+                found = _resident(sid)
+                if found:
+                    live_comp = found[1]
+            except Exception:
+                live_comp = None
+        ti = _tail_info(sid, live=bool(_exact), comp=live_comp)
+        size = _panel_context(sid, exact=exact, comp=live_comp)
         gate = int((ti or {}).get("gate") or 0) or None
         st = (ti or {}).get("state") or ""
         # Истинно точное число: только единый расчёт живого движка. Всё, что
@@ -2441,7 +2449,8 @@ _TAIL_CACHE: dict[str, tuple[float, dict]] = {}
 _TAIL_CACHE_TTL = 300.0  # сек: режим хвоста не меняется от хода к ходу
 
 
-def _tail_info(session_id: str | None = None, live: bool = True) -> dict | None:
+def _tail_info(session_id: str | None = None, live: bool = True,
+               comp=None) -> dict | None:
     """Режим хвоста и что останется после сжатия — для панели и тоста.
 
     Режим читается с ЖИВОГО движка (``comp.tail_mode``): конфиг может
@@ -2453,9 +2462,10 @@ def _tail_info(session_id: str | None = None, live: bool = True) -> dict | None:
     Возвращает ``{mode, tail, summary, after, threshold, share, source}``
     или None, если хвост посчитать не из чего.
     """
-    comp = None
     agent = None
-    if session_id and live:
+    if comp is not None:
+        pass
+    elif session_id and live:
         try:
             found = _resident(session_id)
             if found:
@@ -2764,17 +2774,26 @@ def _toast_panel(session_id: str | None, exact: int | None = None,
         return f"idle-compact: status failed ({exc})"
 
 
-def _panel_context(session_id: str | None, exact: int | None = None) -> int | None:
+def _panel_context(session_id: str | None, exact: int | None = None,
+                   comp=None) -> int | None:
     """Текущий размер для панели. Порог — только из ``_tail_info``.
 
-    Раньше здесь считался второй, упрощённый порог по фейковому компрессору
-    (доля x порог без головы) и все вызывающие моменты заменяли его цифрой
-    ``_tail_info``. Оставлен только размер: вызовы, у которых есть ``ti``,
-    возьмут его ``ti["gate"]`` как раньше.
+    Размер — максимум из замера usage и оценки ядра по истории: решение о
+    сжатии (_fire, _do_compress) идёт по ``max(api_size, estimate)``, поэтому
+    один только usage занижал панель на сотню тысяч токенов (скрин 09.12:
+    чип 120K против 322.7k в баре приложения).
     """
     if not session_id:
         return None
-    size = exact if exact else _apply_core_size(session_id, _cached_usage(session_id))
+    size = exact if exact else _cached_usage(session_id)
+    if comp is not None:
+        try:
+            est = _estimate_history(comp, session_id)
+            if est and int(est) > int(size or 0):
+                size = int(est)
+        except Exception:
+            pass
+    size = _apply_core_size(session_id, size or 0)
     return size if size and size > 0 else None
 
 
