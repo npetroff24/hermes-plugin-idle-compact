@@ -662,6 +662,12 @@ def _on_post_compaction(session_id=None, old_session_id=None, after_tokens=None,
         "idle-compact: ядро сжало %s (reason=%s, after=%s) — guard взведён",
         session_id, reason, after,
     )
+    for sid in ids:
+        try:
+            _remember_last(str(sid), after)
+            _TAIL_CACHE.pop(str(sid), None)
+        except Exception:
+            pass
 
 
 def _core_record(session_id: str) -> tuple[float, int | None] | None:
@@ -684,6 +690,92 @@ def _apply_core_size(session_id: str, size: int) -> int:
     if rec is not None and rec[1] is not None:
         return min(size, rec[1])
     return size
+
+
+# Последняя чистка по сессии на диске: {session_id: {after, ts}}.
+# `last_compression_rough_tokens` живёт в объекте компрессора и теряется при
+# эвикции агента — без записи порог в чипе/панели не посчитать после простоя.
+_LAST_FILE = "idle_compact_last.json"
+_LAST_TTL_S = policy.LAST_RECORD_TTL_S
+
+# {session_id: когда}: последнее сжатие не состоялось из-за чужого воркера
+# или аборта. Только в памяти — чип должен уметь сказать «locked».
+_lock_seen: dict[str, float] = {}
+_LOCK_SEEN_TTL_S = policy.LOCK_SEEN_TTL_S
+
+
+def _last_path() -> Path:
+    return _home() / _LAST_FILE
+
+
+def _remember_last(session_id: str, after: int | None) -> None:
+    """Запомнить размер после последней чистки — переживает эвикцию агента."""
+    try:
+        import json
+
+        after = int(after) if after is not None else 0
+        if after <= 0:
+            return
+        path = _last_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data = data if isinstance(data, dict) else {}
+        except Exception:
+            data = {}
+        data[str(session_id)] = {"after": after, "ts": time.time()}
+        cutoff = time.time() - _LAST_TTL_S
+        data = {k: v for k, v in data.items()
+                if float((v or {}).get("ts") or 0) >= cutoff}
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        logger.debug("idle-compact: last record write failed", exc_info=True)
+
+
+def _known_last(session_id: str) -> int | None:
+    """Размер после последней чистки из записи на диске (None — не знаем)."""
+    try:
+        import json
+
+        rec = (json.loads(_last_path().read_text(encoding="utf-8")) or {}).get(str(session_id)) or {}
+        val = int(rec.get("after") or 0)
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+
+def _compaction_state(session_id, comp=None, agent=None, size=None, floor=None) -> dict:
+    """Почему фон сейчас (не) сожмёт — состояние для чипа и панели.
+
+    Приоритет: guard ядра → нет живого агента → cooldown → чужой воркер →
+    холодный кеш → ниже порога → go. «Ready» выставляется только на go,
+    иначе чип обещает сжатие, которого не будет.
+    """
+    rec = _core_record(session_id)
+    if rec is not None:
+        left = max(0, int(rec[0] + _CORE_COMPACTION_TTL_S - time.time()))
+        return {"state": "core-owns",
+                "reason": f"core compacted it, guard {_fmt_dur(left)}"}
+    if comp is None:
+        return {"state": "no-agent",
+                "reason": "no live agent (evicted or another process)"}
+    cd = getattr(comp, "get_active_compression_failure_cooldown", None)
+    try:
+        if callable(cd) and cd():
+            return {"state": "cooldown",
+                    "reason": "cooldown after a failed attempt"}
+    except Exception:
+        pass
+    locked = _lock_seen.get(session_id)
+    if locked and time.time() - locked < _LOCK_SEEN_TTL_S:
+        return {"state": "locked",
+                "reason": "another worker holds the compression lock"}
+    if agent is not None and not _cache_warm_now(agent):
+        return {"state": "cold-cache",
+                "reason": "prompt cache is cold — the core does it"}
+    if size is not None and floor and size < floor:
+        return {"state": "below-floor",
+                "reason": f"need {_fmt_k(int(floor) - int(size))} more"}
+    return {"state": "go", "reason": "will compact while idle"}
 
 # Ожидающие таймеры переживают reload плагина: {session_id: {deadline, stamp, model}}
 _PENDING_FILE = "idle_compact_pending.json"
@@ -1239,7 +1331,7 @@ def _fire(session_id: str, stamp: float, model: str, ctx=None) -> None:
         if res is not None:
             agent_live, comp, route_live, runner_live = res
             _note_window(model, getattr(comp, "context_length", 0))
-            floor = _gate_floor(comp, session_id)
+            floor = _compaction_floor(comp, session_id, _floor_messages(comp, session_id))
             if floor is not None:
                 # Реальный размер последнего промпта из usage API: оценка по
                 # символам занижает в 2–3 раза (JSON, tool_calls, system prompt).
@@ -1544,8 +1636,34 @@ def _expected_result_tokens(compressor, messages=None) -> int:
     return summary + tail + head
 
 
-def _gate_floor(compressor, session_id: str | None = None, messages=None) -> int | None:
-    """Пол из живого порога компрессора + anti-thrash. Нет данных — None (скип)."""
+def _floor_messages(comp, session_id: str):
+    """Сообщения для головы в пороге: None, если истории нет (голова = 0).
+
+    Голова (система + ``protect_first_n``) входит в 3× остатка, поэтому без
+    неё порог занижается на 3 × голова — именно это давало «Ready» в чипе
+    при скипе на сжатии.
+    """
+    get_conv = _history_getter(comp)
+    if not callable(get_conv):
+        return None
+    try:
+        hist = get_conv(session_id) or []
+    except Exception:
+        return None
+    rows = [m for m in hist if isinstance(m, dict) and m.get("role") in {"user", "assistant", "tool"}]
+    return rows or None
+
+
+def _compaction_floor(compressor, session_id: str | None = None, messages=None) -> int | None:
+    """Единый порог фонового сжатия: max(доля × порог, 3 × остаток, last + target).
+
+    Один расчёт обязан идти на взводе (``_fire``), перед сжатием
+    (``_do_compress``) и в панели: три разных порога в одном решении давали
+    «Ready» при фактическом скипе (08.12: 300 000 в чипе против 335 544 на
+    сжатии — разница ровно 3 × голова). Anti-thrash считается ВСЕГДА, а не
+    только в fallback-ветке: иначе он мёртв, и порог не растёт после ядровой
+    чистки, хотя контекст уже меньше.
+    """
     # Тестовый режим: явный гейт из файла имеет приоритет.
     test = _test_settings(session_id)
     if test.get("gate"):
@@ -1553,14 +1671,6 @@ def _gate_floor(compressor, session_id: str | None = None, messages=None) -> int
             return int(test["gate"])
         except Exception:
             pass
-    target = None
-    try:
-        thr = int(getattr(compressor, "threshold_tokens", 0) or 0)
-        ratio = float(getattr(compressor, "summary_target_ratio", 0) or 0)
-        if thr > 0 and ratio > 0:
-            target = int(thr * ratio)
-    except Exception:
-        target = None
     _gcfg = _read_config()  # один парс — дальше только проброс
     ratio, _base = _gate_ratio(session_id, _gcfg)
     window_now = int(getattr(compressor, "context_length", 0) or 0)
@@ -1571,29 +1681,34 @@ def _gate_floor(compressor, session_id: str | None = None, messages=None) -> int
         # Компрессор без context_length (хук без движка) — берём замеренное окно.
         win_cached = _cached_window(getattr(compressor, "model", "") or "")
         thr_now = _live_threshold(win_cached or None, _gcfg) or 0
-    if thr_now > 0:
-        # Доля живого порога компрессора — приоритетнее цели и режима.
-        gate = int(ratio * thr_now)
-        # Но вход обязан быть заметно больше результата, иначе сжатие не окупится:
-        # держим пол от ожидаемого размера после сжатия.
-        expected = _expected_result_tokens(compressor, messages)
-        if expected > 0:
-            gate = max(gate, int(RESULT_FACTOR * expected))
-        return gate
-    if target is None:
-        # Фактическое окно модели из живого компрессора — не выдуманное.
-        window = int(getattr(compressor, "context_length", 0) or 0)
-        target = _live_target(window_tokens=window or None, cfg=_gcfg)
-    if target is None:
-        return None
-    floor = int(target * GATE_K)
     expected = _expected_result_tokens(compressor, messages)
-    if expected > 0:
-        floor = max(floor, int(RESULT_FACTOR * expected))
+    if thr_now > 0:
+        floor = int(ratio * thr_now)
+        if expected > 0:
+            floor = max(floor, int(RESULT_FACTOR * expected))
+    else:
+        target = _live_target(window_tokens=window_now or None, cfg=_gcfg)
+        if target is None:
+            return None
+        floor = int(target * GATE_K)
+        if expected > 0:
+            floor = max(floor, int(RESULT_FACTOR * expected))
+    # Anti-thrash: после последней чистки вход обязан подрасти на цель
+    # (`порог × target_ratio`). Раньше эта ветка жила за `return` в главной
+    # ветке и не срабатывала ни разу при живом пороге.
+    try:
+        target = int(thr_now * float(getattr(compressor, "summary_target_ratio", 0) or 0)) or 0
+    except Exception:
+        target = 0
     last = getattr(compressor, "last_compression_rough_tokens", 0)
-    if isinstance(last, int) and not isinstance(last, bool) and last > 0:
+    if isinstance(last, int) and not isinstance(last, bool) and last > 0 and target > 0:
         floor = max(floor, last + target)
     return floor
+
+
+def _gate_floor(compressor, session_id: str | None = None, messages=None) -> int | None:
+    """Совместимое имя единого порога — см. ``_compaction_floor``."""
+    return _compaction_floor(compressor, session_id, messages)
 
 
 def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
@@ -1775,6 +1890,12 @@ def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
                         except Exception:
                             shrank = True
                     did_compress = not (skipped or aborted) and shrank
+                    if skipped or aborted:
+                        # Чип должен сказать «locked», а не «Ready»: сжатие
+                        # не состоялось, хотя порог мог быть пройден.
+                        _lock_seen[session_id] = time.time()
+                    elif did_compress:
+                        _lock_seen.pop(session_id, None)
                     if not did_compress:
                         logger.info(
                             "idle-compact: сжатие не выполнено (lock=%s abort=%s shrank=%s) — агент не выселяем",
@@ -2288,12 +2409,28 @@ def _rpc_status(params=None, session_id: str | None = None, _exact: bool = True,
         params = params or {}
         sid = params.get("session_id") or session_id
         exact = _breakdown_size(sid) if _exact else None
-        size, gate = _panel_context(sid, exact=exact)
         ti = _tail_info(sid, live=bool(_exact))
+        size, gate = _panel_context(sid, exact=exact)
         if ti and ti.get("gate"):
             gate = ti["gate"]
-        if size is not None and gate:
-            chip = "Ready" if size >= gate else f"{_fmt_k(gate - size)} left"
+        st = (ti or {}).get("state") or ""
+        # Пометка «оценка» только когда неизвестна база anti-thrash:
+        # с записью на диске цифра такая же, как на сжатии.
+        est = " (est)" if not (ti or {}).get("last") else ""
+        if size is not None and gate and size < gate:
+            chip = f"{_fmt_k(gate - size)} left{est}"
+        elif st == "go" and size is not None and gate:
+            chip = "Ready"
+        elif st == "core-owns":
+            chip = "core owns"
+        elif st == "no-agent":
+            chip = f"{_fmt_k(gate)} gate{est}" if gate else "idle-compact"
+        elif st == "cooldown":
+            chip = "cooldown"
+        elif st == "locked":
+            chip = "locked"
+        elif st == "cold-cache":
+            chip = "cache cold"
         else:
             chip = "idle-compact"
         panel = _toast_panel(sid, exact=exact, tail=ti)
@@ -2319,10 +2456,12 @@ def _tail_info(session_id: str | None = None, live: bool = True) -> dict | None:
     или None, если хвост посчитать не из чего.
     """
     comp = None
+    agent = None
     if session_id and live:
         try:
             found = _resident(session_id)
             if found:
+                agent = found[0]
                 comp = found[1]
         except Exception:
             comp = None
@@ -2382,15 +2521,38 @@ def _tail_info(session_id: str | None = None, live: bool = True) -> dict | None:
         ratio = DEFAULT_GATE_RATIO
     share = int(ratio * thr) if thr else 0
     gate = 0
+    gate_source = "config"
+    last = 0
     if comp is not None:
         try:
-            gate = int(_live_gate(comp, session_id, cfg) or 0)
+            gate = int(_compaction_floor(comp, session_id, _floor_messages(comp, session_id or "")) or 0)
         except Exception:
             gate = 0
+        if gate:
+            gate_source = "engine"
+        try:
+            last = int(getattr(comp, "last_compression_rough_tokens", 0) or 0)
+        except Exception:
+            last = 0
+    if not last and session_id:
+        last = _known_last(session_id) or 0
     if not gate:
         # Без живого движка голова неизвестна: пол считаем по хвосту и
-        # саммари и говорим об этом в панели, а не выдаём за факт.
+        # саммари плюс anti-thrash из записи на диске, и помечаем источник.
         gate = max(share, int(RESULT_FACTOR * (tail + summary)))
+        if last and thr:
+            try:
+                tr = float(comp_cfg.get("target_ratio") or 0.2)
+            except Exception:
+                tr = 0.2
+            gate = max(gate, last + int(thr * tr))
+    try:
+        tr = float(comp_cfg.get("target_ratio") or 0.2)
+    except Exception:
+        tr = 0.2
+    target_tokens = int(thr * tr) if thr else 0
+    state = _compaction_state(session_id, comp=comp, agent=agent,
+                              size=None, floor=gate or None)
     info = {
         "mode": mode,
         "tail": tail,
@@ -2399,7 +2561,12 @@ def _tail_info(session_id: str | None = None, live: bool = True) -> dict | None:
         "threshold": thr,
         "share": share,
         "gate": gate,
+        "gate_source": gate_source,
+        "last": last,
+        "target": target_tokens,
         "source": source,
+        "state": state.get("state") or "",
+        "reason": state.get("reason") or "",
     }
     if source == "engine" and session_id:
         _TAIL_CACHE[session_id] = (time.time(), info)
@@ -2454,12 +2621,18 @@ def _cmd_status(raw_args: str = "", session_id: str | None = None, _exact_size: 
         )
     if gate and ti and ti.get("threshold"):
         note = ""
+        if ti.get("last"):
+            note = (f" — anti-thrash: last compaction {_fmt_k(ti['last'])} "
+                    f"+ target {_fmt_k(ti.get('target') or 0)}")
         if ti.get("share") and gate > ti["share"]:
-            note = f" — raised by the 3× result floor (share would be {_fmt_k(ti['share'])})"
+            extra = f"3× result floor (share would be {_fmt_k(ti['share'])})"
+            note = f" — raised by {extra}" if not note else f"{note}; raised by {extra}"
         lines.append(
             f"background: fires between {_fmt_k(gate)} and {_fmt_k(ti['threshold'])} "
             f"while idle{note}"
         )
+    if ti and ti.get("state") and ti["state"] != "go":
+        lines.append(f"state: {ti['state']} — {ti.get('reason') or ''}".rstrip(" —"))
     watch = _panel_watch(session_id)
     if watch:
         lines.append(watch)
@@ -2523,6 +2696,10 @@ def _bar_numbers(session_id: str | None, exact: int | None = None,
                 "tail": int(ti["tail"]),
                 "after": int(ti["after"]),
                 "tail_source": ti["source"],
+                "gate_source": ti.get("gate_source") or ti["source"],
+                "last": int(ti.get("last") or 0),
+                "state": ti.get("state") or "",
+                "reason": ti.get("reason") or "",
             })
         return out
     except Exception:
@@ -2542,12 +2719,23 @@ def _toast_panel(session_id: str | None, exact: int | None = None,
         ti = tail if tail is not None else _tail_info(session_id)
         if ti and ti.get("gate"):
             gate = ti["gate"]
-        if _core_record(session_id or "") is not None:
-            state = "Core owns it — standing by"
-        elif size is not None and gate:
-            if size < gate:
-                state = "Below gate — won't touch"
-            else:
+        st = (ti or {}).get("state") or ""
+        reason = (ti or {}).get("reason") or ""
+        if size is not None:
+            if st == "core-owns":
+                state = f"Core owns it — {reason}"
+            elif gate and size < gate:
+                # Порог не пройден — ближайшая причина, даже если агента нет.
+                state = f"Below gate — won't touch (need {_fmt_k(gate - size)} more)"
+            elif st == "no-agent":
+                state = "No live agent — cannot compact this chat"
+            elif st == "cooldown":
+                state = "Cooldown after a failed attempt"
+            elif st == "locked":
+                state = "Locked by another worker"
+            elif st == "cold-cache":
+                state = "Prompt cache is cold — the core will compact"
+            elif gate:
                 when = ""
                 try:
                     entry = (_load_pending() or {}).get(session_id or "") or {}

@@ -212,6 +212,9 @@ function Chip({ data }) {
 
   const tip = snap.bar
     ? `Used ${fmtT(snap.bar.used)} · idle gate ${fmtT(snap.bar.idle_gate)} · threshold ${fmtT(snap.bar.threshold)}`
+      + (snap.bar.state && snap.bar.state !== 'go'
+        ? ` · ${snap.bar.state}${snap.bar.reason ? ': ' + snap.bar.reason : ''}`
+        : '')
       + (snap.bar.tail_mode
         ? ` · tail ${snap.bar.tail_mode} ${fmtT(snap.bar.tail)}${snap.bar.tail_source === 'config' ? ' (config)' : ''} → ~${fmtT(snap.bar.after)} after compaction`
         : '')

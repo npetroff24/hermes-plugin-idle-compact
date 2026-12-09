@@ -116,7 +116,7 @@ class TestExactCoreCount(UsageLiveBase):
         mod, home = self._with_home_and_cache()
         self._with_breakdown(mod, 181500)
         res = mod._rpc_status({"session_id": "s-e"})
-        self.assertEqual(res["chip"], f"{mod._fmt_k(300000 - 181500)} left")
+        self.assertEqual(res["chip"], f"{mod._fmt_k(300000 - 181500)} left (est)")
         self.assertEqual(res["bar"]["used"], 181500)
         self.assertIn("Below gate", res["panel"])
 
@@ -124,7 +124,7 @@ class TestExactCoreCount(UsageLiveBase):
         mod, home = self._with_home_and_cache()
         mod._resident = lambda sid: None  # type: ignore[attr-defined]
         res = mod._rpc_status({"session_id": "s-e"})
-        self.assertEqual(res["chip"], "~290K left")
+        self.assertEqual(res["chip"], "~290K left (est)")
         self.assertIn("Below gate", res["panel"])
         self.assertEqual(res["bar"]["used"], 10000)
 
@@ -217,7 +217,12 @@ class TestToastAndBar(UsageLiveBase):
 
     def test_toast_below_gate(self):
         mod, _ = self._home_full(tokens=10000)
-        out = mod._toast_panel("s-t")
+        ti = {"mode": "lean", "tail": 25000, "summary": 10000, "after": 35000,
+              "threshold": 500000, "share": 300000, "gate": 300000,
+              "gate_source": "engine", "last": 0, "target": 100000,
+              "source": "engine", "state": "below-floor",
+              "reason": "need ~290K more"}
+        out = mod._toast_panel("s-t", tail=ti)
         self.assertIn("Below gate", out)
         self.assertNotIn("current context", out)
 
@@ -225,7 +230,11 @@ class TestToastAndBar(UsageLiveBase):
         mod, home = self._home_full(tokens=400000)
         (home / "idle_compact_pending.json").write_text(
             json.dumps({"s-t": {"deadline": time.time() + 480}}), encoding="utf-8")
-        out = mod._toast_panel("s-t")
+        ti = {"mode": "lean", "tail": 25000, "summary": 10000, "after": 35000,
+              "threshold": 500000, "share": 300000, "gate": 300000,
+              "gate_source": "engine", "last": 0, "target": 100000,
+              "source": "engine", "state": "go", "reason": "will compact while idle"}
+        out = mod._toast_panel("s-t", tail=ti)
         self.assertIn("Will compact after ~8m idle", out)
 
     def test_toast_core_owns(self):

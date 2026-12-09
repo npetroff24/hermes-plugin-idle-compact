@@ -249,11 +249,26 @@ class TestRpcStatus(StatusBase):
                         "facts": {"input": 1, "cache_read": 1, "output": 1, "calls": 1}})
             + "\n", encoding="utf-8")
         res = mod._rpc_status({"session_id": "s1"})
-        self.assertEqual(res["chip"], "~290K left")
+        self.assertEqual(res["chip"], "~290K left (est)")
         self.assertIn("Below gate", res["panel"])
         self.assertIn("saved: +$0.06", res["panel"])
 
-    def test_rpc_ready_over_gate(self):
+    def test_rpc_ready_only_when_state_is_go(self):
+        mod, home = self._mod_with_home(
+            "plugins:\n  idle_compact:\n    idle_gate_ratio: 0.6\n"
+        )
+        self._db_with_session(home)
+        (home / "idle_compact_windows.json").write_text(
+            json.dumps({"m": 1000000}), encoding="utf-8")
+        (home / "idle_compact_usage.json").write_text(
+            json.dumps({"s1": {"tokens": 500000, "ts": time.time()}}),
+            encoding="utf-8")
+        with mock.patch.object(mod, "_compaction_state",
+                               return_value={"state": "go", "reason": ""}):
+            res = mod._rpc_status({"session_id": "s1"})
+        self.assertEqual(res["chip"], "Ready")
+
+    def test_rpc_without_agent_never_says_ready(self):
         mod, home = self._mod_with_home(
             "plugins:\n  idle_compact:\n    idle_gate_ratio: 0.6\n"
         )
@@ -264,7 +279,8 @@ class TestRpcStatus(StatusBase):
             json.dumps({"s1": {"tokens": 500000, "ts": time.time()}}),
             encoding="utf-8")
         res = mod._rpc_status({"session_id": "s1"})
-        self.assertEqual(res["chip"], "Ready")
+        self.assertNotEqual(res["chip"], "Ready")
+        self.assertIn("gate", res["chip"])
 
     def test_push_status_broadcasts(self):
         import sys
@@ -310,7 +326,7 @@ class TestRpcStatus(StatusBase):
         self.assertEqual(seen.get("emit"), ("idle-compact", "s1", "status"))
         self.assertNotIn("broadcast", seen)
         payload = seen.get("payload") or {}
-        self.assertEqual(payload.get("chip"), "~290K left")
+        self.assertEqual(payload.get("chip"), "~290K left (est)")
         self.assertIn("Below gate", payload.get("panel", ""))
         bar = payload.get("bar") or {}
         self.assertEqual(bar.get("used"), 10000)

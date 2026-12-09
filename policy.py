@@ -20,6 +20,8 @@ __all__ = [
     "CORE_COMPACTION_TTL_S",
     "DEFAULT_TTL_SECONDS",
     "MIN_DELAY_S",
+    "LAST_RECORD_TTL_S",
+    "LOCK_SEEN_TTL_S",
     "REQUEST_TIMEOUT_S",
     "SCHEDULE_MARGIN_S",
     "TTL_BY_MODEL_SUBSTR",
@@ -49,6 +51,14 @@ WATCHDOG_MIN_GRACE_S = 3600.0
 # Таймеры живут до ~1 ч (deepseek: min(5100, выселение 3600) − 30 с),
 # запас четырёхкратный.
 CORE_COMPACTION_TTL_S = 4 * 3600.0
+
+# Сколько храним запись «размер после последней чистки» на диске: она нужна
+# чипу и панели, когда живого агента нет (эвикция, другой процесс).
+LAST_RECORD_TTL_S = 24 * 3600.0
+
+# Сколько показываем «locked» после неудачной попытки сжатия (чужой воркер
+# или аборт): чип не должен обещать Ready сразу после такого отказа.
+LOCK_SEEN_TTL_S = 600.0
 
 
 def ttl_for(model: str) -> int:
