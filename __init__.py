@@ -680,15 +680,21 @@ def _core_record(session_id: str) -> tuple[float, int | None] | None:
         return rec
 
 
-def _apply_core_size(session_id: str, size: int) -> int:
+def _apply_core_size(session_id: str, size: int, seen_ts: float | None = None) -> int:
     """Свежий размер из записи ядра вместо протухшей оценки.
 
     ``last_prompt_tokens`` обновляется только на запросах, а ядерное сжатие
     запроса не делает — без этого таймер видел бы старый большой размер.
+
+    Подменять можно только запись, которая СТАРШЕ сжатия: она описывает
+    состояние до него. Если размер записан позже (``seen_ts`` > время записи
+    ядра), он уже учитывает сжатие и рост после него — иначе чип на четыре
+    часа прибивал бы «Used» к остатку после сжатия.
     """
     rec = _core_record(session_id)
     if rec is not None and rec[1] is not None:
-        return min(size, rec[1])
+        if seen_ts is None or float(seen_ts) <= float(rec[0]):
+            return min(size, rec[1])
     return size
 
 
@@ -939,17 +945,27 @@ def _note_usage(session_id: str, tokens: int) -> None:
         logger.debug("idle-compact: usage cache write failed", exc_info=True)
 
 
-def _cached_usage(session_id: str) -> int:
-    """Реальный размер сессии из кеша. Не видели — 0. Только чтение."""
+def _cached_usage_entry(session_id: str) -> tuple[int, float]:
+    """Размер сессии из кеша и когда он записан: ``(tokens, ts)``.
+
+    Время нужно, чтобы отличить запись до ядерного сжатия от свежей.
+    Не видели — ``(0, 0.0)``. Только чтение.
+    """
     import json
 
     for _ in range(2):  # второй шанс при чтении в момент чужой записи
         try:
             data = json.loads(_usage_path().read_text(encoding="utf-8"))
-            return int(((data or {}).get(str(session_id or "")) or {}).get("tokens") or 0)
+            rec = (data or {}).get(str(session_id or "")) or {}
+            return int(rec.get("tokens") or 0), float(rec.get("ts") or 0)
         except Exception:
             continue
-    return 0
+    return 0, 0.0
+
+
+def _cached_usage(session_id: str) -> int:
+    """Реальный размер сессии из кеша. Не видели — 0. Только чтение."""
+    return _cached_usage_entry(session_id)[0]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1347,7 +1363,7 @@ def _fire(session_id: str, stamp: float, model: str, ctx=None) -> None:
             floor = gate
         size = exact if exact is not None else _rough_tokens(session_id)
         # Guard: свежий размер из записи ядра вместо протухшей оценки.
-        size = _apply_core_size(session_id, size)
+        size = _apply_core_size(session_id, size, _cached_usage_entry(session_id)[1])
         idle_min = (time.time() - last_ts) / 60 if last_ts else -1
         if size <= floor:
             logger.info(
@@ -2785,15 +2801,18 @@ def _panel_context(session_id: str | None, exact: int | None = None,
     """
     if not session_id:
         return None
-    size = exact if exact else _cached_usage(session_id)
+    if exact:
+        size, seen = exact, time.time()
+    else:
+        size, seen = _cached_usage_entry(session_id)
     if comp is not None:
         try:
             est = _estimate_history(comp, session_id)
             if est and int(est) > int(size or 0):
-                size = int(est)
+                size, seen = int(est), time.time()  # оценка посчитана сейчас
         except Exception:
             pass
-    size = _apply_core_size(session_id, size or 0)
+    size = _apply_core_size(session_id, size or 0, seen)
     return size if size and size > 0 else None
 
 

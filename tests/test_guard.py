@@ -56,6 +56,30 @@ class TestPostCompactionGuard(unittest.TestCase):
         self.mod._on_post_compaction(session_id="s2", after_tokens=10000)
         self.assertEqual(self.mod._apply_core_size("s2", 100000), 10000)
 
+    def test_apply_core_size_keeps_fresh_size_after_core_compaction(self):
+        """Размер, записанный позже сжатия, уже учитывает рост — не подменяем."""
+        self.mod._on_post_compaction(session_id="s4", after_tokens=160000)
+        rec = self.mod._core_record("s4")
+        assert rec is not None
+        self.assertEqual(self.mod._apply_core_size("s4", 282500, rec[0] + 60), 282500)
+        # запись старше сжатия описывает состояние до него — подменяем как раньше
+        self.assertEqual(self.mod._apply_core_size("s4", 282500, rec[0] - 60), 160000)
+
+    def test_panel_context_not_pinned_to_post_compaction_size(self):
+        """Чип не должен четыре часа показывать остаток после сжатия ядра."""
+        import json
+        import tempfile
+        home = Path(tempfile.mkdtemp())
+        self.mod._home = lambda: home  # type: ignore[assignment]
+        self.mod._on_post_compaction(session_id="s5", after_tokens=160000)
+        usage = home / "idle_compact_usage.json"
+        usage.write_text(json.dumps({"s5": {"tokens": 282500, "ts": time.time()}}),
+                         encoding="utf-8")
+        self.assertEqual(self.mod._panel_context("s5"), 282500)
+        # протухшая запись размера (до сжатия) — по-прежнему режем до остатка
+        usage.write_text(json.dumps({"s5": {"tokens": 282500, "ts": 1.0}}), encoding="utf-8")
+        self.assertEqual(self.mod._panel_context("s5"), 160000)
+
     def test_apply_core_size_no_record(self):
         self.assertEqual(self.mod._apply_core_size("nope", 100000), 100000)
 

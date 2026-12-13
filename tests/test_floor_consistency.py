@@ -135,11 +135,11 @@ class PanelSizeTest(unittest.TestCase):
     def setUp(self):
         self.mod = load_init()
 
-    def _panel(self, comp, usage=120000, est=322700):
-        with mock.patch.object(self.mod, "_cached_usage", return_value=usage), \
+    def _panel(self, comp, usage=120000, est=322700, seen=0.0):
+        with mock.patch.object(self.mod, "_cached_usage_entry", return_value=(usage, seen)), \
                 mock.patch.object(self.mod, "_estimate_history", return_value=est), \
                 mock.patch.object(self.mod, "_apply_core_size",
-                                  side_effect=lambda sid, s: s):
+                                  side_effect=lambda sid, s, ts=None: s):
             return self.mod._panel_context("sid", comp=comp)
 
     def test_estimate_wins_over_stale_usage(self):
@@ -152,9 +152,9 @@ class PanelSizeTest(unittest.TestCase):
                         usage=500000, est=200000), 500000)
 
     def test_without_comp_only_usage(self):
-        with mock.patch.object(self.mod, "_cached_usage", return_value=120000), \
+        with mock.patch.object(self.mod, "_cached_usage_entry", return_value=(120000, 0.0)), \
                 mock.patch.object(self.mod, "_apply_core_size",
-                                  side_effect=lambda sid, s: s):
+                                  side_effect=lambda sid, s, ts=None: s):
             self.assertEqual(self.mod._panel_context("sid"), 120000)
 
 
