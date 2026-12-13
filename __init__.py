@@ -2424,29 +2424,30 @@ def _rpc_status(params=None, session_id: str | None = None, _exact: bool = True,
         params = params or {}
         sid = params.get("session_id") or session_id
         exact = _breakdown_size(sid) if _exact else None
+        # Живого агента ищем и на дешёвом пути: иначе состояние не с кем
+        # сверить и чип врёт «агента нет» на каждом обходе. Это чтение одного
+        # словаря шлюза (плюс строка из своей БД), а не дорогой расчёт ядра —
+        # тот остаётся за кликом (``_breakdown_size``).
         live_comp = None
-        if _exact and sid:
+        if sid:
             try:
                 found = _resident(sid)
                 if found:
                     live_comp = found[1]
             except Exception:
                 live_comp = None
-        ti = _tail_info(sid, live=bool(_exact), comp=live_comp)
+        ti = _tail_info(sid, live=bool(sid), comp=live_comp)
         size = _panel_context(sid, exact=exact, comp=live_comp)
         gate = int((ti or {}).get("gate") or 0) or None
         st = (ti or {}).get("state") or ""
-        # Истинно точное число: только единый расчёт живого движка. Всё, что
-        # считается без головы, обязано носить "(est)".
-        est = "" if (ti or {}).get("gate_source") == "engine" else " (est)"
         if size is not None and gate and size < gate:
-            chip = f"{_fmt_k(gate - size)} left{est}"
+            chip = f"{_fmt_k(gate - size)} left"
         elif st == "go" and size is not None and gate:
             chip = "Ready"
         elif st == "core-owns":
             chip = "core owns"
         elif st == "no-agent":
-            chip = f"{_fmt_k(gate)} gate{est}" if gate else "idle-compact"
+            chip = "core"
         elif st == "cooldown":
             chip = "cooldown"
         elif st == "locked":
@@ -2712,6 +2713,16 @@ def _bar_numbers(session_id: str | None, exact: int | None = None,
         if not thr:
             return None
         out = {"used": int(size), "idle_gate": int(gate), "threshold": int(thr)}
+        try:
+            from . import savings
+
+            saved_me, n_me, saved_all, n_all = savings.ledger_totals(session_id)
+            out.update({
+                "saved_session": round(saved_me, 2), "n_session": int(n_me),
+                "saved_total": round(saved_all, 2), "n_total": int(n_all),
+            })
+        except Exception:
+            pass
         if ti:
             out.update({
                 "tail_mode": ti["mode"],

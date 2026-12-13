@@ -161,6 +161,38 @@ function fmtT(n) {
   return `~${Math.round(v / 1000)}K`
 }
 
+function stateWord(b) {
+  // Одно слово вместо простыни причин: техника живёт в панели по клику.
+  if (b.state === 'core-owns') return 'core owns'
+  if (b.state === 'no-agent') return 'no agent'
+  if (b.state === 'cold-cache') return 'cache cold'
+  if (b.state === 'locked') return 'locked'
+  if (b.state === 'cooldown') return 'cooldown'
+  if (b.state === 'below-floor') return 'below gate'
+  if (b.state === 'go') {
+    return b.idle_gate && b.used < b.idle_gate ? 'below gate' : 'Ready'
+  }
+  return ''
+}
+
+function money(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return '?'
+  return `${n >= 0 ? '+' : '−'}$${Math.abs(n).toFixed(2)}`
+}
+
+function buildTip(b) {
+  const parts = []
+  if (Number(b.n_total) > 0) {
+    const mine = Number(b.n_session) > 0 ? money(b.saved_session) : '—'
+    parts.push(`saved: this chat ${mine} · all chats ${money(b.saved_total)}`)
+  }
+  parts.push(`${fmtT(b.used)} of ${fmtT(b.threshold)} in use`)
+  const word = stateWord(b)
+  if (word) parts.push(word)
+  return `${parts.join(' · ')} — click for details`
+}
+
 function Chip({ data }) {
   const snap = useValue(data)
 
@@ -211,14 +243,7 @@ function Chip({ data }) {
   }
 
   const tip = snap.bar
-    ? `Used ${fmtT(snap.bar.used)} · idle gate ${fmtT(snap.bar.idle_gate)} · threshold ${fmtT(snap.bar.threshold)}`
-      + (snap.bar.state && snap.bar.state !== 'go'
-        ? ` · ${snap.bar.state}${snap.bar.reason ? ': ' + snap.bar.reason : ''}`
-        : '')
-      + (snap.bar.tail_mode
-        ? ` · tail ${snap.bar.tail_mode} ${fmtT(snap.bar.tail)}${snap.bar.tail_source === 'config' ? ' (config)' : ''} → ~${fmtT(snap.bar.after)} after compaction`
-        : '')
-      + ' — click for details'
+    ? buildTip(snap.bar)
     : 'idle-compact status — click for details'
   return jsx(Tip, {
     label: tip,

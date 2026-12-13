@@ -116,7 +116,7 @@ class TestExactCoreCount(UsageLiveBase):
         mod, home = self._with_home_and_cache()
         self._with_breakdown(mod, 181500)
         res = mod._rpc_status({"session_id": "s-e"})
-        self.assertEqual(res["chip"], f"{mod._fmt_k(300000 - 181500)} left (est)")
+        self.assertEqual(res["chip"], f"{mod._fmt_k(300000 - 181500)} left")
         self.assertEqual(res["bar"]["used"], 181500)
         self.assertIn("Below gate", res["panel"])
 
@@ -124,14 +124,17 @@ class TestExactCoreCount(UsageLiveBase):
         mod, home = self._with_home_and_cache()
         mod._resident = lambda sid: None  # type: ignore[attr-defined]
         res = mod._rpc_status({"session_id": "s-e"})
-        self.assertEqual(res["chip"], "~290K left (est)")
+        self.assertEqual(res["chip"], "~290K left")
         self.assertIn("Below gate", res["panel"])
         self.assertEqual(res["bar"]["used"], 10000)
 
-    def test_push_stays_cheap(self):
+    def test_push_skips_only_the_expensive_core_count(self):
+        """Пуш ищет агента (это чтение словаря), но не считает точный размер ядра."""
         mod, home = self._with_home_and_cache()
         seen = []
         mod._resident = lambda sid: seen.append(sid) or (object(), None, "", None)  # type: ignore[attr-defined]
+        costed = []
+        mod._breakdown_size = lambda sid: costed.append(sid) or 181500  # type: ignore[attr-defined]
         pkg = ModuleType("hermes_cli")
         pe = ModuleType("hermes_cli.plugin_events")
         pe.emit_plugin_session_event = lambda *a: True
@@ -140,7 +143,8 @@ class TestExactCoreCount(UsageLiveBase):
         sys.modules["hermes_cli.plugin_events"] = pe
         self.addCleanup(lambda: self._restore_sys(old_pkg, old_mod))
         mod._push_status("s-e")
-        self.assertEqual(seen, [])
+        self.assertEqual(costed, [])
+        self.assertTrue(seen)
 
     def _restore_sys(self, old_pkg, old_mod):
         if old_pkg is None:

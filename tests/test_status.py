@@ -129,6 +129,45 @@ class TestPanelMoney(StatusBase):
         self.assertIn("compactions counted: 0", out)
         self.assertNotIn("saved:", out)
 
+    def test_ledger_totals_split_this_chat_and_all(self):
+        mod, home = self._mod_with_home()
+        evs = [
+            {"ev": "settle", "session": "s1", "saved_usd": 0.06},
+            {"ev": "settle", "session": "s1", "saved_usd": -0.01},
+            {"ev": "settle", "session": "s2", "saved_usd": 0.03},
+            {"ev": "other", "session": "s1", "saved_usd": 5.0},  # не settle — мимо
+        ]
+        (home / "idle_compact_ledger.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8")
+        sv = load_savings()
+        sv._TOTALS_STAMP = None  # кеш между тестами
+        mine, n_mine, allv, n_all = sv.ledger_totals("s1")
+        self.assertAlmostEqual(mine, 0.05, places=6)
+        self.assertEqual(n_mine, 2)
+        self.assertAlmostEqual(allv, 0.08, places=6)
+        self.assertEqual(n_all, 3)
+
+    def test_bar_carries_savings_for_tip(self):
+        mod, home = self._mod_with_home()
+        self._db_with_session(home, session_id="s1")
+        (home / "idle_compact_windows.json").write_text(
+            json.dumps({"m": 1000000}), encoding="utf-8")
+        (home / "idle_compact_usage.json").write_text(
+            json.dumps({"s1": {"tokens": 10000, "ts": time.time()}}), encoding="utf-8")
+        lines = [
+            {"ev": "settle", "session": "s1", "saved_usd": 0.23},
+            {"ev": "settle", "session": "s2", "saved_usd": 0.10},
+        ]
+        (home / "idle_compact_ledger.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in lines) + "\n", encoding="utf-8")
+        load_savings()._TOTALS_STAMP = None
+        bar = mod._bar_numbers("s1")
+        assert bar is not None
+        self.assertEqual(bar["saved_session"], 0.23)
+        self.assertEqual(bar["n_session"], 1)
+        self.assertEqual(bar["saved_total"], 0.33)
+        self.assertEqual(bar["n_total"], 2)
+
     def test_no_gloss_without_waste(self):
         mod, home = self._mod_with_home()
         (home / "idle_compact_ledger.jsonl").write_text(
@@ -249,7 +288,7 @@ class TestRpcStatus(StatusBase):
                         "facts": {"input": 1, "cache_read": 1, "output": 1, "calls": 1}})
             + "\n", encoding="utf-8")
         res = mod._rpc_status({"session_id": "s1"})
-        self.assertEqual(res["chip"], "~290K left (est)")
+        self.assertEqual(res["chip"], "~290K left")
         self.assertIn("Below gate", res["panel"])
         self.assertIn("saved: +$0.06", res["panel"])
 
@@ -280,7 +319,7 @@ class TestRpcStatus(StatusBase):
             encoding="utf-8")
         res = mod._rpc_status({"session_id": "s1"})
         self.assertNotEqual(res["chip"], "Ready")
-        self.assertIn("gate", res["chip"])
+        self.assertEqual(res["chip"], "core")
 
     def test_push_status_broadcasts(self):
         import sys
@@ -326,7 +365,7 @@ class TestRpcStatus(StatusBase):
         self.assertEqual(seen.get("emit"), ("idle-compact", "s1", "status"))
         self.assertNotIn("broadcast", seen)
         payload = seen.get("payload") or {}
-        self.assertEqual(payload.get("chip"), "~290K left (est)")
+        self.assertEqual(payload.get("chip"), "~290K left")
         self.assertIn("Below gate", payload.get("panel", ""))
         bar = payload.get("bar") or {}
         self.assertEqual(bar.get("used"), 10000)

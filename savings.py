@@ -475,3 +475,56 @@ def ledger_tail(limit: int = 20) -> list[dict]:
         return [json.loads(x) for x in lines if x.strip()]
     except Exception:
         return []
+
+
+# ── Экономия для подсказки чипа ──────────────────────────────────────────
+
+_TOTALS_STAMP: tuple[int, int] | None = None
+_TOTALS_PER: dict[str, tuple[float, int]] = {}
+_TOTALS_ALL: tuple[float, int] = (0.0, 0)
+
+
+def ledger_totals(session_id: str | None = None) -> tuple[float, int, float, int]:
+    """Экономия для подсказки: ``(этой сессии, её сжатий, всех сессий, всех сжатий)``.
+
+    Считается по журналу ``idle_compact_ledger.jsonl``: одна строка на сжатие,
+    поле ``saved_usd`` (может быть отрицательным — сжатие в минус).
+    Файл перечитывается только когда изменился: строк немного, но чип
+    опрашивается часто.
+    """
+    global _TOTALS_STAMP, _TOTALS_PER, _TOTALS_ALL
+    try:
+        st = ledger_path().stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return 0.0, 0, 0.0, 0
+    if stamp != _TOTALS_STAMP:
+        per: dict[str, list[float]] = {}
+        total = [0.0, 0]
+        try:
+            with open(ledger_path(), encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(ev, dict) or ev.get("ev") != "settle":
+                        continue
+                    try:
+                        usd = float(ev.get("saved_usd") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    cell = per.setdefault(str(ev.get("session") or ""), [0.0, 0])
+                    cell[0] += usd
+                    cell[1] += 1
+                    total[0] += usd
+                    total[1] += 1
+        except OSError:
+            return 0.0, 0, 0.0, 0
+        _TOTALS_STAMP = stamp
+        _TOTALS_PER = {k: (v[0], int(v[1])) for k, v in per.items()}
+        _TOTALS_ALL = (total[0], int(total[1]))
+    mine, n_mine = _TOTALS_PER.get(str(session_id or ""), (0.0, 0))
+    return mine, n_mine, _TOTALS_ALL[0], _TOTALS_ALL[1]
