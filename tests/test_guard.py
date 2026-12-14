@@ -83,6 +83,23 @@ class TestPostCompactionGuard(unittest.TestCase):
     def test_apply_core_size_no_record(self):
         self.assertEqual(self.mod._apply_core_size("nope", 100000), 100000)
 
+    def test_guard_not_held_after_proactive_prune(self):
+        """Чистка выхлопа при смене модели — не повод держать плагина 4 часа."""
+        self.mod._on_post_compaction(session_id="s6", after_tokens=31301,
+                                     reason="proactive_prune")
+        rec = self.mod._core_record("s6")
+        self.assertFalse(self.mod._core_guard_active(rec))
+        st = self.mod._compaction_state("s6")
+        self.assertNotEqual(st["state"], "core-owns")
+
+    def test_guard_held_after_real_compaction(self):
+        self.mod._on_post_compaction(session_id="s7", after_tokens=159882,
+                                     reason="threshold")
+        rec = self.mod._core_record("s7")
+        self.assertTrue(self.mod._core_guard_active(rec))
+        st = self.mod._compaction_state("s7")
+        self.assertEqual(st["state"], "core-owns")
+
     def test_fire_skips_when_core_compacted_after_arm(self):
         calls = []
         self.mod._session_row = lambda sid: calls.append(sid) or {"id": sid}  # type: ignore[attr-defined]

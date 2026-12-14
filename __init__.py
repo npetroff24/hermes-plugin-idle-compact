@@ -631,7 +631,7 @@ _CORE_COMPACTION_TTL_S = policy.CORE_COMPACTION_TTL_S
 
 # {session_id: (когда ядро сжало, размер после)} — только в памяти:
 # таймеры тоже не переживают рестарт, хранить на диске нечего.
-_core_compactions: dict[str, tuple[float, int | None]] = {}
+_core_compactions: dict[str, tuple[float, int | None, str | None]] = {}
 _core_compactions_lock = threading.Lock()
 
 
@@ -653,14 +653,16 @@ def _on_post_compaction(session_id=None, old_session_id=None, after_tokens=None,
         return
     with _core_compactions_lock:
         for sid in ids:
-            _core_compactions[str(sid)] = (now, after)
+            _core_compactions[str(sid)] = (now, after, str(reason or ""))
         # Чистка старья заодно: словарь не растёт без bound.
         cutoff = now - _CORE_COMPACTION_TTL_S
-        for sid in [s for s, (ts, _) in _core_compactions.items() if ts < cutoff]:
+        for sid in [s for s, rec in _core_compactions.items() if rec[0] < cutoff]:
             del _core_compactions[sid]
     logger.info(
-        "idle-compact: ядро сжало %s (reason=%s, after=%s) — guard взведён",
+        "idle-compact: ядро сжало %s (reason=%s, after=%s) — %s",
         session_id, reason, after,
+        "guard не держим: чистка выхлопа" if str(reason or "") in _NO_GUARD_REASONS
+        else "guard взведён",
     )
     for sid in ids:
         try:
@@ -670,7 +672,7 @@ def _on_post_compaction(session_id=None, old_session_id=None, after_tokens=None,
             pass
 
 
-def _core_record(session_id: str) -> tuple[float, int | None] | None:
+def _core_record(session_id: str) -> tuple[float, int | None, str | None] | None:
     """Запись о ядерном сжатии сессии или None (протухшие стираем)."""
     with _core_compactions_lock:
         rec = _core_compactions.get(session_id)
@@ -678,6 +680,20 @@ def _core_record(session_id: str) -> tuple[float, int | None] | None:
             _core_compactions.pop(session_id, None)
             return None
         return rec
+
+
+#: Причины, после которых guard не держим: ядро только вычистило выхлоп
+#: инструментов, история почти та же, и новый кеш пишется первым же запросом.
+#: От двойного сжатия плагина уже берегут порог и проверка тёплого кеша.
+_NO_GUARD_REASONS = frozenset({"proactive_prune"})
+
+
+def _core_guard_active(rec: tuple[float, int | None, str | None] | None) -> bool:
+    """Держим ли guard по записи ядра: после чистки выхлопа — нет."""
+    if rec is None:
+        return False
+    reason = rec[2] if len(rec) > 2 else ""
+    return reason not in _NO_GUARD_REASONS
 
 
 def _apply_core_size(session_id: str, size: int, seen_ts: float | None = None) -> int:
@@ -757,7 +773,7 @@ def _compaction_state(session_id, comp=None, agent=None, size=None, floor=None) 
     иначе чип обещает сжатие, которого не будет.
     """
     rec = _core_record(session_id)
-    if rec is not None:
+    if rec is not None and _core_guard_active(rec):
         left = max(0, int(rec[0] + _CORE_COMPACTION_TTL_S - time.time()))
         return {"state": "core-owns",
                 "reason": f"core compacted it, guard {_fmt_dur(left)}"}
