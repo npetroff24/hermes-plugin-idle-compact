@@ -140,6 +140,22 @@ def _summary_api_variant(Base=None) -> str | None:
         return None
 
 
+def _summary_takes_data_use(Base=None) -> bool:
+    """Принимает ли ядро третий аргумент ``data_use`` (появился 08.12.2026).
+
+    Ядро зовёт ``_call_summary_llm(messages, prompt_started_at, data_use)``;
+    обёртка со старой сигнатурой падала с TypeError, саммари не генерировалось
+    и ядро вставляло deterministic fallback. Пробрасываем аргумент только
+    туда, где база его объявляет, — старые ядра не ломаем.
+    """
+    try:
+        if Base is None:
+            Base = _import_base()
+        return "data_use" in inspect.signature(Base._call_summary_llm).parameters
+    except Exception:
+        return False
+
+
 def _run_warm(_self, extra_source: str, call_super):
     """Общая warm-логика для обоих API ядра.
 
@@ -282,9 +298,12 @@ class IdleWarmCompressor:
 
             # ── перехват LLM-вызова суммирования ─────────────────────────
             # Сигнатура зависит от ревизии ядра: старый API — prompt строкой,
-            # новый — пара [system, user]. Ветку выбираем один раз при build().
+            # новый — пара [system, user]; с 08.12 ядро добавляет data_use.
+            # Ветку выбираем один раз при build().
+            _pass_data_use = _summary_takes_data_use(Base)
             if _summary_api_variant(Base) == "messages":
-                def _call_summary_llm(self, messages: list, prompt_started_at: float) -> str:
+                def _call_summary_llm(self, messages: list, prompt_started_at: float,
+                                      data_use=frozenset(), _pass=_pass_data_use) -> str:
                     try:
                         text = "\n\n".join(
                             str(m.get("content") or "")
@@ -292,16 +311,23 @@ class IdleWarmCompressor:
                         )
                     except Exception:
                         text = ""
-                    return _run_warm(
-                        self, text,
-                        lambda: super(_Engine, self)._call_summary_llm(messages, prompt_started_at),
-                    )
+                    if _pass:
+                        _super_call = lambda: super(_Engine, self)._call_summary_llm(
+                            messages, prompt_started_at, data_use)
+                    else:
+                        _super_call = lambda: super(_Engine, self)._call_summary_llm(
+                            messages, prompt_started_at)
+                    return _run_warm(self, text, _super_call)
             else:
-                def _call_summary_llm(self, prompt: str, prompt_started_at: float) -> str:
-                    return _run_warm(
-                        self, prompt,
-                        lambda: super(_Engine, self)._call_summary_llm(prompt, prompt_started_at),
-                    )
+                def _call_summary_llm(self, prompt: str, prompt_started_at: float,
+                                      data_use=frozenset(), _pass=_pass_data_use) -> str:
+                    if _pass:
+                        _super_call = lambda: super(_Engine, self)._call_summary_llm(
+                            prompt, prompt_started_at, data_use)
+                    else:
+                        _super_call = lambda: super(_Engine, self)._call_summary_llm(
+                            prompt, prompt_started_at)
+                    return _run_warm(self, prompt, _super_call)
 
             # ── вспомогательное ──────────────────────────────────────────
             def _warm_max_tokens(self) -> int | None:

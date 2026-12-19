@@ -89,7 +89,7 @@ class TestWarmFlag(unittest.TestCase):
         # подменяем родительский вызов только в тесте
         base = type(e).__mro__[1]
         original = base._call_summary_llm
-        base._call_summary_llm = lambda self, p, t: fake_super(p, t)
+        base._call_summary_llm = lambda self, p, t, data_use=frozenset(): fake_super(p, t)
         try:
             out = e._call_summary_llm("prompt", 0.0)
         finally:
@@ -105,7 +105,7 @@ class TestWarmFlag(unittest.TestCase):
                                         "api_mode": "chat_completions", "api_key": "k"})
         base = type(e).__mro__[1]
         original = base._call_summary_llm
-        base._call_summary_llm = lambda self, p, t: "aux-fallback"
+        base._call_summary_llm = lambda self, p, t, data_use=frozenset(): "aux-fallback"
         try:
             out = e._call_summary_llm("prompt", 0.0)  # warm упадёт: пустой messages
         finally:
@@ -120,7 +120,7 @@ class TestWarmFlag(unittest.TestCase):
                                         "api_mode": "chat_completions", "api_key": "k"})
         base = type(e).__mro__[1]
         original = base._call_summary_llm
-        base._call_summary_llm = lambda self, p, t: "aux"
+        base._call_summary_llm = lambda self, p, t, data_use=frozenset(): "aux"
         try:
             with self.assertLogs(level="WARNING") as logs:
                 e._call_summary_llm("prompt", 0.0)
@@ -229,6 +229,61 @@ class TestMessagesApi(unittest.TestCase):
                                    {"role": "user", "content": "u"}], 0.0)
         self.assertEqual(out, "aux-summary")
         self.assertEqual(len(e.aux_messages), 2)
+
+
+class TestSummarySignature(unittest.TestCase):
+    """Ядро с 08.12 зовёт _call_summary_llm с третьим аргументом data_use."""
+
+    def test_detects_data_use_only_when_base_has_it(self):
+        we = _load()
+
+        class BaseOld:
+            def _call_summary_llm(self, messages, prompt_started_at):
+                return "old"
+
+        class BaseNew:
+            def _call_summary_llm(self, messages, prompt_started_at, data_use=frozenset()):
+                return "new"
+
+        self.assertFalse(we._summary_takes_data_use(BaseOld))
+        self.assertTrue(we._summary_takes_data_use(BaseNew))
+
+    def test_real_engine_accepts_third_argument_and_forwards_it(self):
+        we = _load()
+        Engine = we.IdleWarmCompressor.build()
+        e = Engine(model="m", base_url="https://x/v1", api_key="k",
+                   provider="p", api_mode="chat_completions", config_context_length=100000)
+        base = type(e).__mro__[1]
+        original = base._call_summary_llm
+        seen = {}
+
+        def fake(self, messages, ts, data_use=frozenset()):
+            seen["data_use"] = data_use
+            return "aux"
+
+        base._call_summary_llm = fake
+        try:
+            out = e._call_summary_llm([{"role": "user", "content": "x"}], 0.0,
+                                      frozenset({"connector"}))
+        finally:
+            base._call_summary_llm = original
+        self.assertEqual(out, "aux")
+        self.assertEqual(seen.get("data_use"), frozenset({"connector"}))
+
+    def test_real_engine_still_works_with_two_arguments(self):
+        """Старый вызов без data_use продолжает работать (дефолт)."""
+        we = _load()
+        Engine = we.IdleWarmCompressor.build()
+        e = Engine(model="m", base_url="https://x/v1", api_key="k",
+                   provider="p", api_mode="chat_completions", config_context_length=100000)
+        base = type(e).__mro__[1]
+        original = base._call_summary_llm
+        base._call_summary_llm = lambda self, messages, ts, data_use=frozenset(): "aux2"
+        try:
+            out = e._call_summary_llm([{"role": "user", "content": "x"}], 0.0)
+        finally:
+            base._call_summary_llm = original
+        self.assertEqual(out, "aux2")
 
 
 if __name__ == "__main__":
