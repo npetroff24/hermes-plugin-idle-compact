@@ -1860,6 +1860,11 @@ def _do_compress(session_id: str, model: str, size: int, ctx, agent=None,
                 kwargs["commit_fence"] = fence
 
             def run() -> None:
+                # nonlocal обязателен: без него присваивание создаёт локальную
+                # переменную run(), и в work() флаг навсегда остаётся False —
+                # тогда после успешного сжатия savings.end_compaction не зовётся
+                # (леджер молчит), а агент не выселяется.
+                nonlocal did_compress
                 # Только тёплым: без захвата последнего реального запроса префикс
                 # не совпадёт с кешем, и сжатие уйдёт в штатный aux за полную цену.
                 engine = getattr(agent, "context_compressor", None)
